@@ -2,10 +2,49 @@ import 'server-only';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { HttpError } from '@/lib/server/http';
+import { getProcessOperationalCollector } from '@/lib/sarin/queue';
 import type { AiProvider, CloudAiProvider } from '@/types/ai';
 import { reservePaidCallBudget, releaseUndispatchedPaidCallBudget, settlePaidCallBudget, type PaidCallContext, type BudgetReservation } from '@/lib/server/ai-budget';
 import { consumePlatformGenerationCapability } from '@/lib/server/platform-support-bot';
 import { quotePaidCall } from '@/lib/server/ai-pricing';
+import type { SignalErrorClass } from '../../../shared/operational-signals';
+
+type EngineBoundary = 'engine_ollama' | 'engine_deepseek' | 'engine_gemini';
+const recordedEngineErrors = new WeakSet<object>();
+
+function providerBoundary(provider: unknown): EngineBoundary {
+  if (provider === 'deepseek') return 'engine_deepseek';
+  if (provider === 'gemini') return 'engine_gemini';
+  return 'engine_ollama';
+}
+
+function isTimeoutError(error: unknown, callerSignal?: AbortSignal): boolean {
+  if (!(error instanceof Error)) return false;
+  if (error.name === 'TimeoutError') return true;
+  if (error.name === 'AbortError' && !callerSignal?.aborted) return true;
+  if (/timeout|timed out|etimedout/i.test(error.message)) return true;
+  const code = (error as { code?: unknown }).code;
+  return typeof code === 'string' && /TIMEOUT|TIMEDOUT/i.test(code);
+}
+
+function recordEngineError(
+  boundary: EngineBoundary,
+  errorClass: SignalErrorClass,
+  httpStatus: number | null,
+  providerCode: string | null,
+  error?: unknown,
+): void {
+  try {
+    getProcessOperationalCollector().recordBoundaryError({ boundary, errorClass, httpStatus, providerCode });
+  } catch { /* Best-effort telemetry never interferes with inference. */ }
+  if (error && typeof error === 'object') recordedEngineErrors.add(error);
+}
+
+function recordEngineSuccess(boundary: EngineBoundary, latencyMs: number): void {
+  try {
+    getProcessOperationalCollector().recordBoundarySuccess(boundary, latencyMs);
+  } catch { /* Best-effort telemetry never interferes with inference. */ }
+}
 
 export type ContentPart = { type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } };
 export interface ToolCall { id: string; type: 'function'; function: { name: string; arguments: string }; }
@@ -78,22 +117,36 @@ function unavailableMessage(provider: EngineProvider, status?: number): string {
   return `SarinBot no puede conectar con ${name}. Inténtalo de nuevo en un momento.`;
 }
 
-async function responseJson(response: Response, onResolved?: () => void): Promise<unknown> {
+async function responseJson(response: Response, onResolved?: () => void, boundary?: EngineBoundary): Promise<unknown> {
   const reader = response.body?.getReader();
-  if (!reader) { onResolved?.(); throw new HttpError(502, 'El motor devolvió una respuesta vacía.'); }
+  if (!reader) {
+    onResolved?.();
+    const err = new HttpError(502, 'El motor devolvió una respuesta vacía.');
+    if (boundary) recordEngineError(boundary, 'RESPONSE_INVALID', 502, 'RESPONSE_EMPTY', err);
+    throw err;
+  }
   const chunks: Uint8Array[] = []; let size = 0;
   try {
     while (true) {
       const { done, value } = await reader.read(); if (done) break;
       size += value.byteLength;
-      if (size > 2 * 1024 * 1024) { await reader.cancel(); throw new HttpError(502, 'Respuesta del motor demasiado grande.'); }
+      if (size > 2 * 1024 * 1024) {
+        await reader.cancel();
+        const err = new HttpError(502, 'Respuesta del motor demasiado grande.');
+        if (boundary) recordEngineError(boundary, 'RESPONSE_INVALID', 502, 'RESPONSE_OVERSIZED', err);
+        throw err;
+      }
       chunks.push(value);
     }
   } finally { reader.releaseLock(); }
   onResolved?.();
   const all = new Uint8Array(size); let offset = 0;
   for (const chunk of chunks) { all.set(chunk, offset); offset += chunk.byteLength; }
-  try { return JSON.parse(new TextDecoder().decode(all)); } catch { throw new HttpError(502, 'Respuesta no válida del motor.'); }
+  try { return JSON.parse(new TextDecoder().decode(all)); } catch {
+    const err = new HttpError(502, 'Respuesta no válida del motor.');
+    if (boundary) recordEngineError(boundary, 'RESPONSE_INVALID', 502, 'RESPONSE_INVALID_JSON', err);
+    throw err;
+  }
 }
 
 const assistantSchema = z.object({ choices: z.array(z.object({ message: z.object({
@@ -191,12 +244,28 @@ function chatRequest(provider: EngineProvider, model: string, messages: EngineMe
 export function serializePlatformSupportRequest(system: string, question: string): string {
   return JSON.stringify(chatRequest('deepseek', 'deepseek-flash', [{ role: 'system', content: system }, { role: 'user', content: question }]));
 }
-async function chatTransport(config: ReturnType<typeof engineConfig>, body: string, signal: AbortSignal, onStart?: () => void, onResolved?: () => void) {
+async function chatTransport(config: ReturnType<typeof engineConfig>, body: string, signal: AbortSignal, onStart?: () => void, onResolved?: () => void, callerSignal?: AbortSignal) {
   signal.throwIfAborted();
   onStart?.();
-  const response = await fetch(config.url.toString(), { method: 'POST', headers: config.headers, cache: 'no-store', redirect: 'error', signal, body });
-  if (!response.ok) { await response.body?.cancel(); if (response.status >= 400 && response.status < 500) onResolved?.(); throw new HttpError(503, unavailableMessage(config.provider, response.status)); }
-  return responseJson(response, onResolved);
+  const boundary = providerBoundary(config.provider);
+  let response: Response;
+  try {
+    response = await fetch(config.url.toString(), { method: 'POST', headers: config.headers, cache: 'no-store', redirect: 'error', signal, body });
+  } catch (error) {
+    if (!callerSignal?.aborted || isTimeoutError(error, callerSignal)) {
+      const errorClass: SignalErrorClass = isTimeoutError(error, callerSignal) ? 'TIMEOUT' : 'TRANSPORT_UNAVAILABLE';
+      recordEngineError(boundary, errorClass, null, errorClass === 'TIMEOUT' ? 'ENGINE_TIMEOUT' : 'TRANSPORT_ERROR', error);
+    }
+    throw error;
+  }
+  if (!response.ok) {
+    await response.body?.cancel();
+    if (response.status >= 400 && response.status < 500) onResolved?.();
+    const err = new HttpError(503, unavailableMessage(config.provider, response.status));
+    recordEngineError(boundary, response.status >= 400 && response.status < 500 ? 'UPSTREAM_4XX' : 'UPSTREAM_5XX', response.status, `HTTP_${response.status}`, err);
+    throw err;
+  }
+  return responseJson(response, onResolved, boundary);
 }
 function deepSeekUsage(raw: unknown): EngineTokenUsage | null {
   const usage = usageSchema.safeParse(raw);
@@ -212,44 +281,65 @@ function chatAssistant(data: unknown): EngineAssistantMessage {
 /** Internal runtime capability is consumed before fetch; structural objects grant nothing. */
 export async function completePlatformSupport(capability: object, body: string, signal: AbortSignal, onUsage: (value: EngineUsageObservation) => void): Promise<EngineAssistantMessage> {
   const grant = consumePlatformGenerationCapability(capability, body, signal);
-  const observation: EngineUsageObservation = { callId: grant.generationToken, provider: 'deepseek', model: null, startedAt: Date.now(), finishedAt: 0, success: false, usage: null };
+  const startedAt = Date.now();
+  const observation: EngineUsageObservation = { callId: grant.generationToken, provider: 'deepseek', model: null, startedAt, finishedAt: 0, success: false, usage: null };
   try {
-    const config = engineConfig(false, 'deepseek');
-    const data = await chatTransport(config, body, AbortSignal.any([signal, AbortSignal.timeout(config.timeoutMs)]));
+    let config: ReturnType<typeof engineConfig>;
+    try { config = engineConfig(false, 'deepseek'); }
+    catch (error) { recordEngineError('engine_deepseek', 'CONFIG_INVALID', null, 'CONFIG_INVALID', error); throw error; }
+    const data = await chatTransport(config, body, AbortSignal.any([signal, AbortSignal.timeout(config.timeoutMs)]), undefined, undefined, signal);
     if (data && typeof data === 'object') {
       const metadata = data as Record<string, unknown>;
       observation.model = typeof metadata.model === 'string' && /^[A-Za-z0-9_.:-]{1,100}$/.test(metadata.model) ? metadata.model : null;
       observation.usage = deepSeekUsage(metadata.usage);
     }
-    const assistant = chatAssistant(data); observation.success = true; return assistant;
+    let assistant: EngineAssistantMessage;
+    try { assistant = chatAssistant(data); }
+    catch (error) { recordEngineError('engine_deepseek', 'RESPONSE_INVALID', 502, 'RESPONSE_INVALID', error); throw error; }
+    observation.success = true;
+    recordEngineSuccess('engine_deepseek', Math.max(0, Date.now() - startedAt));
+    return assistant;
   } finally { observation.finishedAt = Date.now(); onUsage(observation); }
 }
 
 export type EngineDispatch = <T>(context: EngineDispatchContext, send: (onStart?: () => void, onResolved?: () => void) => Promise<T>) => Promise<T>;
 export async function completeChat(messages: EngineMessage[], tools?: readonly ToolDefinition[], options: { vision?: boolean; signal?: AbortSignal; provider?: EngineProvider; billingContext?: PaidCallContext; beforeDispatch?: (context: EngineDispatchContext) => Promise<void>; dispatch?: EngineDispatch; onUsage?: (observation: EngineUsageObservation) => void | Promise<void> } = {}): Promise<EngineAssistantMessage> {
-  const config = engineConfig(options.vision, options.provider);
-  if (config.provider !== 'ollama' && messages.some(message => Array.isArray(message.content) && message.content.some(part => part.type === 'image_url'))) {
-    throw new HttpError(503, 'Las imágenes requieren el motor local de la Mac.');
+  const candidateBoundary = providerBoundary(options.provider ?? process.env.SARIN_CHAT_PROVIDER ?? 'ollama');
+  let config: ReturnType<typeof engineConfig>;
+  let body: unknown;
+  let gate: string | undefined;
+  let budgetActive: boolean;
+  try {
+    config = engineConfig(options.vision, options.provider);
+    if (config.provider !== 'ollama' && messages.some(message => Array.isArray(message.content) && message.content.some(part => part.type === 'image_url'))) {
+      throw new HttpError(503, 'Las imágenes requieren el motor local de la Mac.');
+    }
+    // Only the supported function-call fields may leave the server.
+    const requestMessages = messages.map(message => message.tool_calls ? {
+      ...message, tool_calls: message.tool_calls.map(call => ({ id: call.id, type: call.type, function: call.function })),
+    } : message);
+    // Validate native history before allocating a billable-call observation or fetching.
+    body = config.provider === 'gemini' ? geminiRequest(messages, tools) : chatRequest(config.provider, config.model, requestMessages, tools);
+    gate = process.env.PILOT_AI_BUDGET_ENFORCED;
+    if (gate !== undefined && !['true', 'false'].includes(gate)) throw new HttpError(503, 'El presupuesto de IA no está configurado.', 'AI_BUDGET_UNAVAILABLE');
+    budgetActive = config.provider !== 'ollama' && gate === 'true';
+    if (budgetActive && !options.billingContext) throw new HttpError(503, 'Falta el contexto del presupuesto de IA.', 'AI_BUDGET_UNAVAILABLE');
+  } catch (error) {
+    if (!(error instanceof HttpError && error.status === 502)) {
+      recordEngineError(candidateBoundary, 'CONFIG_INVALID', null, 'CONFIG_INVALID', error);
+    }
+    throw error;
   }
-  // Only the supported function-call fields may leave the server.
-  const requestMessages = messages.map(message => message.tool_calls ? {
-    ...message, tool_calls: message.tool_calls.map(call => ({ id: call.id, type: call.type, function: call.function })),
-  } : message);
-  // Validate native history before allocating a billable-call observation or fetching.
-  const body = config.provider === 'gemini' ? geminiRequest(messages, tools) : chatRequest(config.provider, config.model, requestMessages, tools);
-  const gate = process.env.PILOT_AI_BUDGET_ENFORCED;
-  if (gate !== undefined && !['true', 'false'].includes(gate)) throw new HttpError(503, 'El presupuesto de IA no está configurado.', 'AI_BUDGET_UNAVAILABLE');
-  const budgetActive = config.provider !== 'ollama' && gate === 'true';
+  const boundary = providerBoundary(config.provider);
   const requestBody = JSON.stringify(body);
   const observation: EngineUsageObservation | undefined = config.provider !== 'ollama'
     ? { callId: randomUUID(), provider: config.provider, model: config.provider === 'gemini' ? null : config.model,
       ...(config.provider === 'gemini' ? { serviceTier: null } : {}), startedAt: Date.now(), finishedAt: 0, success: false, usage: null } : undefined;
   let reservation: BudgetReservation | undefined;
   if (budgetActive) {
-    if (!options.billingContext) throw new HttpError(503, 'Falta el contexto del presupuesto de IA.', 'AI_BUDGET_UNAVAILABLE');
     if (options.signal?.aborted) throw new DOMException('Solicitud cancelada.', 'AbortError');
     const quote = quotePaidCall({ provider: config.provider as CloudAiProvider, model: config.model, requestBytes: Buffer.byteLength(requestBody, 'utf8'), maxOutputTokens: 4096 });
-    reservation = await reservePaidCallBudget({ ...options.billingContext, ...quote, callId: observation!.callId, provider: config.provider as CloudAiProvider, model: config.model });
+    reservation = await reservePaidCallBudget({ ...options.billingContext!, ...quote, callId: observation!.callId, provider: config.provider as CloudAiProvider, model: config.model });
     observation!.model = null;
   }
   // No provider request has been dispatched here. A denied policy check can
@@ -261,8 +351,9 @@ export async function completeChat(messages: EngineMessage[], tools?: readonly T
     if (options.signal?.aborted) { onResolved?.(); throw new DOMException('Solicitud cancelada.', 'AbortError'); }
     const signal = options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(config.timeoutMs)]) : AbortSignal.timeout(config.timeoutMs);
     transportStarted = true;
-    return chatTransport(config, requestBody, signal, onStart, onResolved);
+    return chatTransport(config, requestBody, signal, onStart, onResolved, options.signal);
   };
+  const callStartedAt = Date.now();
   try {
     const data = await (options.dispatch ? options.dispatch(context, send) : send());
     if (observation && data && typeof data === 'object') {
@@ -284,12 +375,18 @@ export async function completeChat(messages: EngineMessage[], tools?: readonly T
       }
     }
     if (config.provider === 'gemini') {
-      const assistant = geminiAssistant(data);
+      let assistant: EngineAssistantMessage;
+      try { assistant = geminiAssistant(data); }
+      catch (error) { recordEngineError(boundary, 'RESPONSE_INVALID', 502, 'RESPONSE_INVALID', error); throw error; }
       if (observation) observation.success = true;
+      recordEngineSuccess(boundary, Math.max(0, Date.now() - callStartedAt));
       return assistant;
     }
-    const assistant = chatAssistant(data);
+    let assistant: EngineAssistantMessage;
+    try { assistant = chatAssistant(data); }
+    catch (error) { recordEngineError(boundary, 'RESPONSE_INVALID', 502, 'RESPONSE_INVALID', error); throw error; }
     if (observation) observation.success = true;
+    recordEngineSuccess(boundary, Math.max(0, Date.now() - callStartedAt));
     return assistant;
   } catch (error) {
     if (!transportStarted) {
@@ -297,6 +394,10 @@ export async function completeChat(messages: EngineMessage[], tools?: readonly T
       throw error;
     }
     if (options.signal?.aborted) throw new DOMException('Solicitud cancelada.', 'AbortError');
+    if (!error || typeof error !== 'object' || !recordedEngineErrors.has(error)) {
+      const errorClass: SignalErrorClass = isTimeoutError(error, options.signal) ? 'TIMEOUT' : 'TRANSPORT_UNAVAILABLE';
+      recordEngineError(boundary, errorClass, null, errorClass === 'TIMEOUT' ? 'ENGINE_TIMEOUT' : 'TRANSPORT_ERROR', error);
+    }
     if (error instanceof HttpError) throw error;
     throw new HttpError(503, unavailableMessage(config.provider));
   } finally {
@@ -317,24 +418,46 @@ export function getEngineConfiguration(provider: EngineProvider): { configured: 
 
 export async function probeEngine(selectedProvider?: EngineProvider): Promise<EngineHealth> {
   let provider: EngineProvider | null = null;
+  const startedAt = Date.now();
+  const candidateBoundary = providerBoundary(selectedProvider ?? process.env.SARIN_CHAT_PROVIDER ?? 'ollama');
   try {
-    provider = selectedProvider === undefined ? getChatProvider() : validateProvider(selectedProvider);
-    const config = engineConfig(false, provider);
+    let config: ReturnType<typeof engineConfig>;
+    try {
+      provider = selectedProvider === undefined ? getChatProvider() : validateProvider(selectedProvider);
+      config = engineConfig(false, provider);
+    } catch (error) {
+      recordEngineError(provider ? providerBoundary(provider) : candidateBoundary, 'CONFIG_INVALID', null, 'CONFIG_INVALID', error);
+      throw error;
+    }
+    const boundary = providerBoundary(provider);
     const modelsUrl = new URL(config.url); modelsUrl.pathname = config.provider === 'gemini' ? modelsUrl.pathname.replace(/:generateContent$/, '') : modelsUrl.pathname.replace(/chat\/completions$/, 'models');
     const response = await fetch(modelsUrl.toString(), { headers: config.headers, method: 'GET', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(5000) });
-    if (!response.ok) { await response.body?.cancel(); throw new HttpError(503, unavailableMessage(provider, response.status)); }
-    const raw = await responseJson(response);
+    if (!response.ok) {
+      await response.body?.cancel();
+      const err = new HttpError(503, unavailableMessage(provider, response.status));
+      recordEngineError(boundary, response.status >= 400 && response.status < 500 ? 'UPSTREAM_4XX' : 'UPSTREAM_5XX', response.status, `HTTP_${response.status}`, err);
+      throw err;
+    }
+    const raw = await responseJson(response, undefined, boundary);
     if (provider === 'gemini') {
       const model = z.object({ name: z.string(), supportedGenerationMethods: z.array(z.string()) }).safeParse(raw);
       const online = model.success && model.data.name === `models/${config.model}` && model.data.supportedGenerationMethods.includes('generateContent');
+      if (online) recordEngineSuccess(boundary, Math.max(0, Date.now() - startedAt));
+      else recordEngineError(boundary, 'RESPONSE_INVALID', response.status, 'MODEL_UNAVAILABLE');
       return { provider, online, checkedAt: Date.now(), visionAvailable: false, ...(!online ? { error: unavailableMessage(provider) } : {}) };
     }
     const data = z.object({ data: z.array(z.object({ id: z.string() })) }).safeParse(raw);
     const ids = data.success ? data.data.data.map((entry) => entry.id) : [];
     const online = ids.includes(config.model);
+    if (online) recordEngineSuccess(boundary, Math.max(0, Date.now() - startedAt));
+    else recordEngineError(boundary, 'RESPONSE_INVALID', response.status, 'MODEL_UNAVAILABLE');
     return { provider, online, checkedAt: Date.now(), visionAvailable: provider === 'ollama' && Boolean(process.env.OLLAMA_VISION_MODEL && ids.includes(process.env.OLLAMA_VISION_MODEL)),
       ...(!online ? { error: unavailableMessage(provider) } : {}) };
   } catch (error) {
+    if (provider && (!error || typeof error !== 'object' || !recordedEngineErrors.has(error))) {
+      const errorClass: SignalErrorClass = isTimeoutError(error) ? 'TIMEOUT' : 'TRANSPORT_UNAVAILABLE';
+      recordEngineError(providerBoundary(provider), errorClass, null, errorClass === 'TIMEOUT' ? 'ENGINE_TIMEOUT' : 'TRANSPORT_ERROR', error);
+    }
     return { provider, online: false, checkedAt: Date.now(), visionAvailable: false,
       error: error instanceof HttpError ? error.message : provider ? unavailableMessage(provider) : 'El proveedor de conversaciones no es válido.' };
   }

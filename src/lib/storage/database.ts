@@ -4,6 +4,7 @@ import type { DataCommand, DataCommitResult, DataFilter, DataRead, DataReadResul
 import { isDataJson, isDataPath } from '../../../shared/data-protocol';
 import type { CollectionReference, Database, DocumentReference, DocumentSnapshot, Query, QueryDocumentSnapshot, QuerySnapshot, Transaction } from './types';
 import { HttpError } from '@/lib/server/http';
+import { getProcessOperationalCollector } from '@/lib/sarin/queue';
 import { recoveryRestricted } from '../../../shared/recovery-admission';
 
 export class StorageError extends HttpError {
@@ -15,6 +16,28 @@ export type DataTransport = (command: DataCommand) => Promise<DataReadResult | D
 const segment = /^[A-Za-z0-9_-]{1,128}$/;
 const field = /^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$/;
 const invalid = () => new StorageError(400, 'DATA_INVALID');
+
+function recordD1Telemetry(fn: (collector: ReturnType<typeof getProcessOperationalCollector>) => void): void {
+  try { fn(getProcessOperationalCollector()); }
+  catch { /* Best-effort telemetry never blocks storage operations. */ }
+}
+
+function recordD1Error(error: unknown, latencyMs: number, attempts?: number): void {
+  if (!(error instanceof StorageError)) return;
+  recordD1Telemetry((collector) => {
+    if (error.status === 409 || error.code === 'DATA_CONFLICT') {
+      collector.recordD1Operation({ latencyMs, attempts, statusCode: 409, errorCode: 'DATA_CONFLICT' });
+      collector.recordBoundaryError({ boundary: 'd1_storage', errorClass: 'CONFLICT_EXHAUSTED', httpStatus: 409, providerCode: 'DATA_CONFLICT' });
+    } else if (error.status === 413 || error.code === 'DATA_LIMIT') {
+      collector.recordD1Operation({ latencyMs, attempts, statusCode: 413, errorCode: 'DATA_LIMIT' });
+      collector.recordBoundaryError({ boundary: 'd1_storage', errorClass: 'STORAGE_LIMIT', httpStatus: 413, providerCode: 'DATA_LIMIT' });
+    } else if (error.status === 503 || error.code === 'DATA_UNAVAILABLE' || error.code === 'DATA_RECOVERY_CLOSED') {
+      const code = error.code === 'DATA_RECOVERY_CLOSED' ? 'DATA_RECOVERY_CLOSED' : 'DATA_UNAVAILABLE';
+      collector.recordD1Operation({ latencyMs, attempts, statusCode: 503, errorCode: code });
+      collector.recordBoundaryError({ boundary: 'd1_storage', errorClass: 'TRANSPORT_UNAVAILABLE', httpStatus: 503, providerCode: code });
+    }
+  });
+}
 
 function assertSegment(value: string): string {
   if (typeof value !== 'string' || !segment.test(value) || ['__proto__', 'prototype', 'constructor'].includes(value)) throw invalid();
@@ -58,13 +81,20 @@ async function privateTransport(command: DataCommand): Promise<DataReadResult | 
 /** A bounded application data API; no Firestore SDK or remote SQL credentials. */
 export function createCloudflareDatabase(transport: DataTransport = privateTransport): Database {
   const identity = Symbol('database');
-  async function read(spec: DataRead): Promise<DataReadResult> {
-    const result = await transport({ action: 'read', read: spec });
-    if (!('documents' in result) || !Array.isArray(result.documents) || !Number.isSafeInteger(result.revision) || result.revision < 0) throw new StorageError(503, 'DATA_UNAVAILABLE');
-    for (const document of result.documents) {
-      if (typeof document.path !== 'string' || (spec.kind === 'document' ? document.path !== spec.path : !document.path.startsWith(spec.path + '/') || document.path.split('/').length !== spec.path.split('/').length + 1)) throw new StorageError(503, 'DATA_UNAVAILABLE');
+  async function read(spec: DataRead, inTx = false): Promise<DataReadResult> {
+    const startedAt = Date.now();
+    try {
+      const result = await transport({ action: 'read', read: spec });
+      if (!('documents' in result) || !Array.isArray(result.documents) || !Number.isSafeInteger(result.revision) || result.revision < 0) throw new StorageError(503, 'DATA_UNAVAILABLE');
+      for (const document of result.documents) {
+        if (typeof document.path !== 'string' || (spec.kind === 'document' ? document.path !== spec.path : !document.path.startsWith(spec.path + '/') || document.path.split('/').length !== spec.path.split('/').length + 1)) throw new StorageError(503, 'DATA_UNAVAILABLE');
+      }
+      recordD1Telemetry((collector) => collector.recordD1Operation({ latencyMs: Math.max(0, Date.now() - startedAt) }));
+      return result;
+    } catch (error) {
+      if (!inTx) recordD1Error(error, Math.max(0, Date.now() - startedAt), 1);
+      throw error;
     }
-    return result;
   }
   function snapshot(path: string, data?: DataRecord): DocumentSnapshot {
     return { id: path.split('/').at(-1)!, exists: data !== undefined, data: () => data === undefined ? undefined : recordCopy(data), get: name => name.split('.').reduce<unknown>((value, key) => value && typeof value === 'object' ? (value as DataRecord)[key] : undefined, data) };
@@ -105,8 +135,13 @@ export function createCloudflareDatabase(transport: DataTransport = privateTrans
     return target instanceof Reference ? { kind: 'document', path: target.path } : target.spec;
   }
   async function commit(command: Extract<DataCommand, { action: 'commit' }>): Promise<void> {
+    const startedAt = Date.now();
     for (let attempt = 0; ; attempt++) {
-      try { await transport(command); return; }
+      try {
+        await transport(command);
+        recordD1Telemetry((collector) => collector.recordD1Operation({ latencyMs: Math.max(0, Date.now() - startedAt) }));
+        return;
+      }
       catch (error) {
         // Only this identical, journaled commit is safe to repeat after a lost
         // transport response. Never recompute business logic on ambiguity.
@@ -118,9 +153,14 @@ export function createCloudflareDatabase(transport: DataTransport = privateTrans
   const database: Database = {
     collection(name) { return new Collection({ kind: 'query', path: assertSegment(name), filters: [], order: [] }); },
     async runTransaction<T>(handler: (transaction: Transaction) => Promise<T>, options?: { maxAttempts?: number }): Promise<T> {
-      if (recoveryRestricted({ SARIN_RECOVERY_MODE: process.env.SARIN_RECOVERY_MODE })) throw new StorageError(503, 'DATA_RECOVERY_CLOSED');
+      if (recoveryRestricted({ SARIN_RECOVERY_MODE: process.env.SARIN_RECOVERY_MODE })) {
+        const closedError = new StorageError(503, 'DATA_RECOVERY_CLOSED');
+        recordD1Error(closedError, 0, 1);
+        throw closedError;
+      }
       const maxAttempts = options?.maxAttempts ?? 10;
       if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 10) throw invalid();
+      const txStartedAt = Date.now();
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
         let revision: number | undefined;
         let closed = false;
@@ -140,7 +180,7 @@ export function createCloudflareDatabase(transport: DataTransport = privateTrans
           async get(target: DocumentReference | Query) {
             assertOpen();
             const spec = targetSpec(target);
-            const result = await read(spec);
+            const result = await read(spec, true);
             assertOpen();
             acceptRevision(result.revision);
             return spec.kind === 'document' ? snapshot(spec.path, result.documents[0]?.data) : querySnapshot(result);
@@ -157,19 +197,34 @@ export function createCloudflareDatabase(transport: DataTransport = privateTrans
         try {
           const result = await handler(transaction);
           if (writes.length) {
-            if (revision === undefined) acceptRevision((await read({ kind: 'document', path: writes[0].path })).revision);
+            if (revision === undefined) acceptRevision((await read({ kind: 'document', path: writes[0].path }, true)).revision);
             closed = true;
             await commit({ action: 'commit', expectedRevision: revision!, requestId: randomUUID(), writes });
           }
           closed = true;
+          recordD1Telemetry((collector) => collector.recordD1Operation({
+            latencyMs: Math.max(0, Date.now() - txStartedAt),
+            attempts: attempt + 1,
+          }));
           return result;
         } catch (error) {
           closed = true;
-          if (error instanceof StorageError && error.code === 'DATA_CONFLICT') continue;
+          if (error instanceof StorageError && error.code === 'DATA_CONFLICT') {
+            if (attempt + 1 < maxAttempts) continue;
+            break;
+          }
+          const latencyMs = Math.max(0, Date.now() - txStartedAt);
+          if (error instanceof StorageError && ([413, 503].includes(error.status) || error.code === 'DATA_LIMIT' || error.code === 'DATA_UNAVAILABLE' || error.code === 'DATA_RECOVERY_CLOSED')) {
+            recordD1Error(error, latencyMs, attempt + 1);
+          } else if (attempt > 0) {
+            recordD1Telemetry((collector) => collector.recordD1Operation({ latencyMs, attempts: attempt + 1 }));
+          }
           throw error;
         }
       }
-      throw new StorageError(409, 'DATA_CONFLICT');
+      const conflictError = new StorageError(409, 'DATA_CONFLICT');
+      recordD1Error(conflictError, Math.max(0, Date.now() - txStartedAt), maxAttempts);
+      throw conflictError;
     },
   };
   return database;
