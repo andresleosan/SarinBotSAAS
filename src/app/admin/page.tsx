@@ -33,6 +33,7 @@ import { AdminAiUsage } from "@/components/admin-ai-usage";
 import { AdminAiBudget } from "@/components/admin-ai-budget";
 import { AdminPlatformBudget } from "@/components/admin-platform-budget";
 import { AdminBookingDataPolicy } from '@/components/admin-booking-data-policy';
+import { AdminOperationalSignals } from "@/components/admin-operational-signals";
 import { AdminWhatsApp } from "@/components/admin-whatsapp";
 import { AdminInvitations } from "@/components/admin-invitations";
 import { BILLING_PLANS, getBillingPlan } from "@/lib/billing-plans";
@@ -254,6 +255,11 @@ function Console({ location }: { location: AdminLocation }) {
       {notice && <Notice>{notice}</Notice>}
       {loading && <Notice>Cargando consola…</Notice>}
       {recordNotice && <div id="admin-record-notice" tabIndex={-1} className="rounded-xl border border-sarin-line p-4 focus-visible:outline-2 focus-visible:outline-sarin-blue"><Notice error={readFailed}>{readFailed ? "No se pudo consultar el registro enlazado." : "El registro enlazado no está entre los datos consultados"}</Notice><Link href={buildAdminHref({ module: "summary" })} scroll={false} className="inline-flex min-h-11 items-center text-sm text-sarin-blue underline">Ir al resumen</Link></div>}
+      {!data && error && (
+        <div className="space-y-3">
+          <AdminOperationalSignals uid={uid} headingLevel={2} />
+        </div>
+      )}
       {data && <>
       <AdminModulePanel id="admin-overview" active={location.section === "overview"} title="Resumen" description="Revisa los registros consultados y elige la tarea que necesitas realizar.">
         <div className="mb-4 grid gap-3 sm:grid-cols-2"><Notice>{data.businesses.length} negocios entre los registros consultados.</Notice><Notice>{pending.length} comprobantes pendientes entre los registros consultados.</Notice></div>
@@ -304,6 +310,9 @@ function Console({ location }: { location: AdminLocation }) {
           )}
         </div>
       </section>
+      <div className="mt-4">
+        <AdminOperationalSignals uid={uid} />
+      </div>
         </details>
       </AdminModulePanel>
       <AdminModulePanel id="admin-provider" active={location.section === "provider"} title="Proveedor de IA" description="Elige el proveedor de los negocios y aplícalo mediante Guardar IA.">

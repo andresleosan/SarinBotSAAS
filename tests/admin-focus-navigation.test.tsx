@@ -13,6 +13,7 @@ vi.mock('@/components/admin-ai-settings', () => ({ AdminAiSettings: () => null }
 vi.mock('@/components/admin-ai-usage', () => ({ AdminAiUsage: () => null }));
 vi.mock('@/components/admin-ai-budget', () => ({ AdminAiBudget: () => createElement('span', {}, 'Budget controls') }));
 vi.mock('@/components/admin-booking-data-policy', () => ({ AdminBookingDataPolicy: () => createElement('span', {}, 'Booking policy controls') }));
+vi.mock('@/components/admin-operational-signals', () => ({ AdminOperationalSignals: () => null }));
 vi.mock('@/components/admin-invitations', () => ({ AdminInvitations: () => createElement('span', {}, 'Invitation controls') }));
 vi.mock('@/components/admin-whatsapp', () => ({ AdminWhatsApp: () => null }));
 vi.mock('@/components/sarin-brand', () => ({ SarinBrand: () => createElement('span', {}, 'SarinBot') }));

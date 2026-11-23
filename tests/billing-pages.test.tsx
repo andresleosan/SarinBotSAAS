@@ -22,6 +22,7 @@ vi.mock("@/components/admin-ai-usage", () => ({ AdminAiUsage: () => null }));
 vi.mock("@/components/admin-ai-budget", () => ({ AdminAiBudget: () => null }));
 vi.mock("@/components/admin-platform-budget", () => ({ AdminPlatformBudget: () => null }));
 vi.mock("@/components/admin-booking-data-policy", () => ({ AdminBookingDataPolicy: () => null }));
+vi.mock("@/components/admin-operational-signals", () => ({ AdminOperationalSignals: () => null }));
 vi.mock("@/components/admin-whatsapp", () => ({ AdminWhatsApp: () => null }));
 vi.mock("@/components/admin-invitations", () => ({ AdminInvitations: () => null }));
 vi.mock("@/components/invitation-redeem", () => ({ InvitationRedeem: () => null }));
