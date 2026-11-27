@@ -14,6 +14,7 @@ import { assertOwner, stableDocumentId } from './businesses';
 import { assertConsent } from './consent';
 import { appointmentRescheduleRevision } from './appointment-rescheduling';
 import { clientPolicyKey, clientUidSchema } from './client-policy';
+import { prepareExternalReminderInvalidation } from './external-reminder-jobs';
 import { documentIdSchema } from './schemas';
 import { HttpError } from './http';
 
@@ -148,10 +149,17 @@ export async function updateAppointmentAttendance(owner: ChatActor, businessId: 
       requestId: command.requestId, requestFingerprint, sequence: revision, previousStatus: appointment.status, status: command.status,
       recordedAt: now, reason: command.correctionReason ?? 'initial', legacyPreviousOutcome: !attendance && appointment.status !== 'confirmed', source });
     if (!parsedEvent.success) throw unverifiable();
+    const invalidation = await prepareExternalReminderInvalidation(tx, db, {
+      businessId,
+      appointment,
+      now,
+      reason: command.status === 'completed' ? 'appointment_completed' : 'appointment_no_show',
+    });
     const event = parsedEvent.data, updated: Appointment = { ...appointment, status: command.status, attendance: { revision, lastEventId: eventId } };
     tx.set(appointmentRef, updated);
     tx.create(eventRef, event);
     for (const [index, ref] of lockRefs.entries()) tx.set(ref, { ...locks[index].data(), version: versions[index] + 1, updatedAt: now });
+    invalidation.apply();
     return { appointment: updated, applied: applied(eventId, event), replayed: false };
   });
 }

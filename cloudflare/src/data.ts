@@ -22,7 +22,7 @@ const encoder = new TextEncoder();
 const fields: Record<string, 'string' | 'number' | 'boolean'> = {
   jobId: 'string', outboxId: 'string', conversationId: 'string', recordType: 'string', kind: 'string', sequence: 'number',
   memberUid: 'string', ownerUid: 'string', 'client.uid': 'string', dateKey: 'string', resourceId: 'string', status: 'string', type: 'string', tenantId: 'string', businessId: 'string', phoneNumberId: 'string', state: 'string', bodyState: 'string', id: 'string', appointmentId: 'string',
-  createdAt: 'number', updatedAt: 'number', submittedAt: 'number', startsAt: 'number', startAt: 'number', startedAt: 'number', endAt: 'number', nextAttemptAt: 'number', bodyExpiresAt: 'number', expiresAt: 'number', enabled: 'boolean',
+  createdAt: 'number', updatedAt: 'number', submittedAt: 'number', startsAt: 'number', startAt: 'number', startedAt: 'number', endAt: 'number', nextAttemptAt: 'number', leaseExpiresAt: 'number', nextCheckAt: 'number', payloadPurgeAt: 'number', purgeAt: 'number', bodyExpiresAt: 'number', expiresAt: 'number', enabled: 'boolean',
   'request.dateKey': 'string', 'request.createdAt': 'number', 'request.id': 'string', waitlistRecordId: 'string',
   __name__: 'string',
 };

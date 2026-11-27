@@ -434,3 +434,92 @@ test('operational signals documents require strict create/set schemas and forbid
     await assert.rejects(executeDataCommand(commit(2, writes), noAccess), isError('DATA_INVALID'));
   }
 });
+
+test('external reminder jobs queries use 0012 indexes, handle ties/nulls, and reject dueAt and invalid ranges', async context => {
+  const env = await fixture(context);
+  const migration = readFileSync(new URL('../migrations/0012_external_appointment_reminders.sql', import.meta.url), 'utf8').replace(/^--.*$/gm, '').replace(/\r?\n/g, ' ');
+  await env.SARIN_DB.exec(migration);
+  await env.SARIN_DB.exec(migration);
+
+  const now = 1_900_000_000_000;
+  const baseJob = {
+    version: 1,
+    businessId: 'demo-biz',
+    appointmentId: 'demo-appt',
+    state: 'pending',
+    nextAttemptAt: now - 1000,
+    leaseExpiresAt: null,
+    nextCheckAt: null,
+    payloadPurgeAt: null,
+    purgeAt: now + 86_400_000,
+  };
+  await executeDataCommand(commit(0, [
+    set('externalReminderJobs/job_tie_b', { ...baseJob, dueAt: now - 500, nextAttemptAt: now - 1000 }),
+    set('externalReminderJobs/job_tie_a', { ...baseJob, dueAt: now - 500, nextAttemptAt: now - 1000 }),
+    set('externalReminderJobs/job_retry', { ...baseJob, state: 'retry_wait', nextAttemptAt: now - 500 }),
+    set('externalReminderJobs/job_sending_expired', { ...baseJob, state: 'sending', nextAttemptAt: null, leaseExpiresAt: now - 1, payloadPurgeAt: now - 100 }),
+    set('externalReminderJobs/job_sending_active', { ...baseJob, state: 'sending', nextAttemptAt: null, leaseExpiresAt: now + 60_000, payloadPurgeAt: null }),
+    set('externalReminderJobs/job_reconcile', { ...baseJob, state: 'accepted', nextAttemptAt: null, nextCheckAt: now - 10, purgeAt: now - 10 }),
+  ]), env);
+
+  const pendingRes = await executeDataCommand(query(
+    'externalReminderJobs',
+    [{ field: 'state', op: '==', value: 'pending' }, { field: 'nextAttemptAt', op: '<=', value: now }],
+    [{ field: 'nextAttemptAt', direction: 'asc' }],
+    6,
+  ), env);
+  assert.deepEqual(pendingRes.documents.map(d => d.path), ['externalReminderJobs/job_tie_a', 'externalReminderJobs/job_tie_b']);
+
+  const retryRes = await executeDataCommand(query(
+    'externalReminderJobs',
+    [{ field: 'state', op: '==', value: 'retry_wait' }, { field: 'nextAttemptAt', op: '<=', value: now }],
+    [{ field: 'nextAttemptAt', direction: 'asc' }],
+    6,
+  ), env);
+  assert.deepEqual(retryRes.documents.map(d => d.path), ['externalReminderJobs/job_retry']);
+
+  const leaseRes = await executeDataCommand(query(
+    'externalReminderJobs',
+    [{ field: 'state', op: '==', value: 'sending' }, { field: 'leaseExpiresAt', op: '<=', value: now }],
+    [{ field: 'leaseExpiresAt', direction: 'asc' }],
+    6,
+  ), env);
+  assert.deepEqual(leaseRes.documents.map(d => d.path), ['externalReminderJobs/job_sending_expired']);
+
+  const checkRes = await executeDataCommand(query(
+    'externalReminderJobs',
+    [{ field: 'state', op: '==', value: 'accepted' }, { field: 'nextCheckAt', op: '<=', value: now }],
+    [{ field: 'nextCheckAt', direction: 'asc' }],
+    6,
+  ), env);
+  assert.deepEqual(checkRes.documents.map(d => d.path), ['externalReminderJobs/job_reconcile']);
+
+  const payloadPurgeRes = await executeDataCommand(query(
+    'externalReminderJobs',
+    [{ field: 'payloadPurgeAt', op: '<=', value: now }],
+    [{ field: 'payloadPurgeAt', direction: 'asc' }],
+    20,
+  ), env);
+  assert.deepEqual(payloadPurgeRes.documents.map(d => d.path), ['externalReminderJobs/job_sending_expired']);
+
+  const purgeRes = await executeDataCommand(query(
+    'externalReminderJobs',
+    [{ field: 'purgeAt', op: '<=', value: now }],
+    [{ field: 'purgeAt', direction: 'asc' }],
+    20,
+  ), env);
+  assert.deepEqual(purgeRes.documents.map(d => d.path), ['externalReminderJobs/job_reconcile']);
+
+  const noAccess = new Proxy({}, { get() { assert.fail('Invalid external reminder query accessed storage.'); } });
+  for (const invalidRead of [
+    query('externalReminderJobs', [{ field: 'payloadPurgeAt', op: '<=', value: null }]),
+    query('externalReminderJobs', [{ field: 'leaseExpiresAt', op: '<=', value: '100' }]),
+    query('externalReminderJobs', [{ field: 'nextCheckAt', op: '<=', value: '100' }]),
+    query('externalReminderJobs', [{ field: 'payloadPurgeAt', op: '<=', value: '100' }]),
+    query('externalReminderJobs', [{ field: 'purgeAt', op: '<=', value: '100' }]),
+    query('externalReminderJobs', [{ field: 'dueAt', op: '<=', value: now }]),
+    query('externalReminderJobs', [], [{ field: 'dueAt', direction: 'asc' }]),
+  ]) {
+    await assert.rejects(executeDataCommand(invalidRead, noAccess), isError('DATA_INVALID'));
+  }
+});

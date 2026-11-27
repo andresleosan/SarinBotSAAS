@@ -23,6 +23,8 @@ import { clientPolicyKey, clientUidSchema } from './client-policy';
 import { prepareBookingActionAdmission } from './booking-action-admission';
 import { readVerifiedAttendanceHead } from './appointment-attendance';
 import { readResourceSchedulePolicy, resourceDayScheduleFingerprint } from './resource-schedules';
+import { externalReminderPreferenceDocId, parseExternalReminderPreferenceRecord } from './external-reminder-preferences';
+import { isExternalEmailPrepareEnabled, prepareExternalReminderInvalidation, prepareExternalReminderJob } from './external-reminder-jobs';
 import { businessConfigSchema, documentIdSchema, requestIdSchema } from './schemas';
 import { HttpError } from './http';
 
@@ -229,9 +231,34 @@ export async function confirmOwnerReschedule(owner: ChatActor, businessId: strin
       resourceId: target.resourceId, serviceName: target.serviceName, price: target.priceCOP, rescheduleRevision: record.sourceRevision + 1, lastRescheduleProposalId: record.id, rescheduledAt: now };
     const rescheduleResult = rescheduleResultSchema.parse({ proposalId: record.id, appointmentId: source.id, revision: record.sourceRevision + 1, dateKey: target.dateKey, startTimeStr: target.startTimeStr, resourceId: target.resourceId, startAt: target.startAt, endAt: target.endAt, confirmedAt: now });
     recovery({ ...record, state: 'applied', result: rescheduleResult }, appointment);
+    const invalidation = await prepareExternalReminderInvalidation(tx, db, {
+      businessId,
+      appointment: source,
+      now,
+      reason: 'appointment_rescheduled',
+    });
+    let preparedJob: { apply: () => void } | undefined;
+    if (isExternalEmailPrepareEnabled() && appointment.client?.uid) {
+      const prefRef = db.collection('businesses').doc(businessId).collection('externalReminderPreferences').doc(externalReminderPreferenceDocId(businessId, appointment.client.uid));
+      const [bookingPolicy, prefDoc] = await Promise.all([
+        readBookingDataPolicy(businessId, db, tx),
+        tx.get(prefRef),
+      ]);
+      const preference = parseExternalReminderPreferenceRecord(prefDoc.data(), businessId, appointment.client.uid);
+      preparedJob = await prepareExternalReminderJob(tx, db, {
+        business,
+        appointment,
+        bookingPolicy,
+        preference,
+        now,
+      });
+      if (record.expiresAt <= Date.now()) return close(Date.now());
+    }
     for (const [index, lock] of lockRefs.entries()) tx.set(lock, { version: versions[index] + 1, updatedAt: now });
     tx.set(db.collection('businesses').doc(businessId).collection('appointments').doc(source.id), appointment);
     tx.set(ref, { ...record, state: 'applied', result: rescheduleResult });
+    invalidation.apply();
+    preparedJob?.apply();
     return { appointment, rescheduleResult, replayed: false };
   });
   if (!result) throw conflict('PROPOSAL_CLOSED', 'La propuesta venció y quedó cerrada. Consulta el origen de nuevo.');

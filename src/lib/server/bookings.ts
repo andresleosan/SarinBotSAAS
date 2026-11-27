@@ -12,9 +12,11 @@ import { documentIdSchema, type BookingInput } from './schemas';
 import { assertClientCanBook, clientPolicyKey } from './client-policy';
 import { assertConsent } from './consent';
 import type { ValidatedBookingSubject } from '@/lib/booking-subject';
-import { assertBookingIntakePolicy } from './booking-data-policy';
+import { assertBookingIntakePolicy, readBookingDataPolicy } from './booking-data-policy';
 import { assertBookingAdmission } from './booking-admission';
 import { assertBookingSubjectConsent, bookingSubjectHash } from './booking-subject-consent';
+import { externalReminderPreferenceDocId, parseExternalReminderPreferenceRecord } from './external-reminder-preferences';
+import { isExternalEmailPrepareEnabled, prepareExternalReminderInvalidation, prepareExternalReminderJob } from './external-reminder-jobs';
 
 type BlockInput = { dateKey: string; startTimeStr: string; endTimeStr: string; resourceId: string; requestId: string; motivo?: string };
 function assertDate(dateKey: string) {
@@ -117,6 +119,22 @@ export async function prepareAppointmentInTransaction(transaction: Transaction, 
     trialUpdate = { business: updated, public: publicBusiness(updated) };
   }
   const publicReference = trialUpdate ? db.collection('publicBusinesses').doc(business.slug) : undefined;
+  let preparedReminderJob: { apply: () => void } | undefined;
+  if (isExternalEmailPrepareEnabled()) {
+    const preferenceRef = businessReference.collection('externalReminderPreferences').doc(externalReminderPreferenceDocId(businessId, user.uid));
+    const [bookingPolicy, preferenceDoc] = await Promise.all([
+      readBookingDataPolicy(businessId, db, transaction),
+      transaction.get(preferenceRef),
+    ]);
+    const preference = parseExternalReminderPreferenceRecord(preferenceDoc.data(), businessId, user.uid);
+    preparedReminderJob = await prepareExternalReminderJob(transaction, db, {
+      business,
+      appointment,
+      bookingPolicy,
+      preference,
+      now,
+    });
+  }
   let applied = false;
   return { kind: 'new', appointment, apply: () => {
     if (applied) return;
@@ -128,6 +146,7 @@ export async function prepareAppointmentInTransaction(transaction: Transaction, 
       transaction.set(publicReference!, trialUpdate.public);
     }
     transaction.create(appointmentReference, appointment);
+    preparedReminderJob?.apply();
   } };
 }
 
@@ -176,11 +195,19 @@ export async function cancelAppointment(user: ChatActor, businessId: string, app
     const lock = await transaction.get(lockReference);
     const clientLockReference = appointment.type === 'appointment' && appointment.client?.uid ? businessReference.collection('bookingLocks').doc(`client_${clientPolicyKey(appointment.client.uid)}`) : null;
     const clientLock = clientLockReference ? await transaction.get(clientLockReference) : null;
-    if (!owner && (!Number.isSafeInteger(appointment.startAt) || appointment.startAt <= Date.now())) throw new HttpError(409, 'Solo puedes cancelar citas que aún no han comenzado.');
+    const now = Date.now();
+    if (!owner && (!Number.isSafeInteger(appointment.startAt) || appointment.startAt <= now)) throw new HttpError(409, 'Solo puedes cancelar citas que aún no han comenzado.');
+    const invalidation = await prepareExternalReminderInvalidation(transaction, db, {
+      businessId,
+      appointment,
+      now,
+      reason: 'appointment_cancelled',
+    });
     const cancelled: Appointment = { ...appointment, status: owner ? 'cancelled_by_owner' : 'cancelled_by_client' };
     transaction.set(reference, cancelled);
-    transaction.set(lockReference, { version: Number(lock.data()?.version ?? 0) + 1, updatedAt: Date.now() });
-    if (clientLockReference) transaction.set(clientLockReference, { version: Number(clientLock?.data()?.version ?? 0) + 1, updatedAt: Date.now() });
+    transaction.set(lockReference, { version: Number(lock.data()?.version ?? 0) + 1, updatedAt: now });
+    if (clientLockReference) transaction.set(clientLockReference, { version: Number(clientLock?.data()?.version ?? 0) + 1, updatedAt: now });
+    invalidation.apply();
     return cancelled;
   });
 }

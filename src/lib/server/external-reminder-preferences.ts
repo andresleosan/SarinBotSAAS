@@ -1,7 +1,7 @@
 import 'server-only';
 import { createHash, createHmac, hkdfSync } from 'node:crypto';
 import type { DecodedIdToken } from 'firebase-admin/auth';
-import type { Business } from '@/types/firestore';
+import type { Appointment, Business } from '@/types/firestore';
 import type { Database, Transaction } from '@/lib/storage/types';
 import { StorageError } from '@/lib/storage/database';
 import { getAdminAuth, getAdminDb } from '@/lib/firebase/admin';
@@ -9,6 +9,11 @@ import { isSubscriptionAllowed } from '@/lib/sarin/subscription';
 import { assertOwner, stableDocumentId } from './businesses';
 import { readBookingDataPolicy } from './booking-data-policy';
 import { readVerifiedConsentAnchor } from './consent';
+import {
+  EXTERNAL_REMINDER_BACKFILL_MAX_APPOINTMENTS,
+  isExternalEmailPrepareEnabled,
+  prepareExternalReminderJob,
+} from './external-reminder-jobs';
 import { HttpError } from './http';
 import { documentIdSchema } from './schemas';
 import {
@@ -185,12 +190,14 @@ function parseSettingsRecord(value: unknown, businessId: string): ExternalRemind
   return parsed.data;
 }
 
-function parsePreferenceRecord(value: unknown, businessId: string, uid: string): ExternalReminderPreferenceRecord | null {
+export function parseExternalReminderPreferenceRecord(value: unknown, businessId: string, uid: string): ExternalReminderPreferenceRecord | null {
   if (value === undefined) return null;
   const parsed = externalReminderPreferenceRecordSchema.safeParse(value);
   if (!parsed.success || parsed.data.businessId !== businessId || parsed.data.uid !== uid) throw unavailable();
   return parsed.data;
 }
+
+const parsePreferenceRecord = parseExternalReminderPreferenceRecord;
 
 function parseReceiptRecord(value: unknown, purpose: Purpose, businessId: string, actorUid: string, requestId: string): ExternalReminderApplied | null {
   if (value === undefined) return null;
@@ -748,6 +755,37 @@ export async function saveExternalReminderPreference(
       commandFingerprint: fingerprint,
     };
 
+    const preparedJobs: { apply: () => void }[] = [];
+    if (command.enabled && isExternalEmailPrepareEnabled()) {
+      if (!policy.ok) throw policy.error;
+      const upcoming = await tx.get(
+        businessRef.collection('appointments')
+          .where('client.uid', '==', secondAuth.uid)
+          .where('status', '==', 'confirmed')
+          .where('type', '==', 'appointment')
+          .where('startAt', '>', now)
+          .orderBy('startAt', 'asc')
+          .limit(EXTERNAL_REMINDER_BACKFILL_MAX_APPOINTMENTS + 1),
+      );
+      if (upcoming.size > EXTERNAL_REMINDER_BACKFILL_MAX_APPOINTMENTS) {
+        throw new HttpError(413, 'Tienes demasiadas citas futuras para preparar recordatorios de una vez.', 'EXTERNAL_REMINDER_BACKFILL_LIMIT');
+      }
+      const appointments = upcoming.docs.map(doc => {
+        const appointment = doc.data() as Appointment;
+        if (appointment.id !== doc.id || appointment.tenantId !== businessId) throw unavailable();
+        return appointment;
+      });
+      preparedJobs.push(...await Promise.all(
+        appointments.map(appointment => prepareExternalReminderJob(tx, db, {
+          business,
+          appointment,
+          bookingPolicy: policy.value,
+          preference: nextRecord,
+          now,
+        })),
+      ));
+    }
+
     tx.set(preferenceRef, nextRecord);
     tx.create(receiptRef, {
       version: 1,
@@ -760,6 +798,7 @@ export async function saveExternalReminderPreference(
       applied,
       createdAt: now,
     });
+    for (const job of preparedJobs) job.apply();
 
     return {
       applied,

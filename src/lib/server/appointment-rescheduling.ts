@@ -15,6 +15,8 @@ import { assertBookingSubjectConsent, bookingSubjectHash } from './booking-subje
 import { assertClientCanReschedule, clientPolicyKey } from './client-policy';
 import { businessConfigSchema, documentIdSchema, type BookingInput } from './schemas';
 import { createBookingProposal } from './booking-proposals';
+import { externalReminderPreferenceDocId, parseExternalReminderPreferenceRecord } from './external-reminder-preferences';
+import { isExternalEmailPrepareEnabled, prepareExternalReminderInvalidation, prepareExternalReminderJob } from './external-reminder-jobs';
 import { HttpError } from './http';
 
 export type AppointmentRescheduleContext = { appointmentId: string; sourceRevision: number; case?: BookingSubjectCase };
@@ -110,7 +112,32 @@ export async function rescheduleAppointmentInTransaction(tx: Transaction, user: 
   const revision = metadata.sourceRevision + 1;
   const appointment: Appointment = { ...source, dateKey: selection.dateKey, startTimeStr: selection.startTimeStr, endTimeStr: toTimeStr(toMinutes(selection.startTimeStr) + service.durationMinutes), startAt, endAt, reservedUntilAt: endAt + service.bufferMinutes * 60000, resourceId: selection.resourceId, serviceName: service.name, price: service.price, rescheduleRevision: revision, lastRescheduleProposalId: proposalId, rescheduledAt: now };
   const rescheduleResult: RescheduleResult = { proposalId, appointmentId: source.id, revision, dateKey: appointment.dateKey, startTimeStr: appointment.startTimeStr, resourceId: appointment.resourceId, startAt, endAt, confirmedAt: now };
+  const invalidation = await prepareExternalReminderInvalidation(tx, db, {
+    businessId: business.id,
+    appointment: source,
+    now,
+    reason: 'appointment_rescheduled',
+  });
+  let preparedJob: { apply: () => void } | undefined;
+  if (isExternalEmailPrepareEnabled()) {
+    const prefRef = businessRef.collection('externalReminderPreferences').doc(externalReminderPreferenceDocId(business.id, user.uid));
+    const [bookingPolicy, prefDoc] = await Promise.all([
+      readBookingDataPolicy(business.id, db, tx),
+      tx.get(prefRef),
+    ]);
+    const preference = parseExternalReminderPreferenceRecord(prefDoc.data(), business.id, user.uid);
+    preparedJob = await prepareExternalReminderJob(tx, db, {
+      business,
+      appointment,
+      bookingPolicy,
+      preference,
+      now,
+    });
+    if (expiresAt <= Date.now()) return null;
+  }
   for (const [index, ref] of lockRefs.entries()) tx.set(ref, { version: Number(locks[index].data()?.version ?? 0) + 1, updatedAt: now });
   tx.set(businessRef.collection('appointments').doc(source.id), appointment);
+  invalidation.apply();
+  preparedJob?.apply();
   return { appointment, rescheduleResult };
 }
