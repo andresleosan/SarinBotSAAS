@@ -307,6 +307,80 @@ export type ExternalReminderSaveResult<T> = {
   replayed: boolean;
 };
 
+export const EXTERNAL_REMINDER_SETTINGS_SUSPEND_REASONS = [
+  'infra_off',
+  'owner_changed',
+  'policy_ineligible',
+  'policy_unavailable',
+  'consent_changed',
+  'plan_inactive',
+  'business_unconfigured',
+] as const;
+
+export const EXTERNAL_REMINDER_PREFERENCE_SUSPEND_REASONS = [
+  'infra_off',
+  'owner_disabled',
+  'owner_changed',
+  'policy_ineligible',
+  'policy_unavailable',
+  'consent_changed',
+  'email_unverified',
+  'email_changed',
+  'auth_cutoff_changed',
+  'key_changed',
+  'business_unconfigured',
+] as const;
+
+export const externalReminderSettingsViewSchema = z.object({
+  businessId: docIdSchema,
+  enabled: z.boolean(),
+  revision: revisionLimitSchema,
+  status: z.enum(['disabled', 'active', 'suspended']),
+  suspendReason: z.enum(EXTERNAL_REMINDER_SETTINGS_SUSPEND_REASONS).nullable(),
+  infraReady: z.boolean(),
+  eligible: z.boolean(),
+  canEnable: z.boolean(),
+  canDisable: z.boolean(),
+  noticeVersion: noticeVersionInputSchema,
+  updatedAt: countSchema.nullable(),
+}).strict();
+
+export const externalReminderPreferenceViewSchema = z.object({
+  businessId: docIdSchema,
+  enabled: z.boolean(),
+  revision: revisionLimitSchema,
+  status: z.enum(['disabled', 'active', 'suspended']),
+  suspendReason: z.enum(EXTERNAL_REMINDER_PREFERENCE_SUSPEND_REASONS).nullable(),
+  channel: z.literal(EXTERNAL_REMINDER_CHANNEL),
+  purpose: z.literal(EXTERNAL_REMINDER_PURPOSE),
+  offsetMinutes: z.literal(EXTERNAL_REMINDER_OFFSET_MINUTES),
+  noticeVersion: noticeVersionInputSchema,
+  maskedEmail: z.string().min(3).max(254).nullable(),
+  emailVerified: z.boolean(),
+  ownerOfferEnabled: z.boolean(),
+  infraReady: z.boolean(),
+  eligible: z.boolean(),
+  canEnable: z.boolean(),
+  canDisable: z.boolean(),
+  updatedAt: countSchema.nullable(),
+}).strict();
+
+export const externalReminderPublicStatusSchema = z.object({
+  state: z.enum(EXTERNAL_REMINDER_PUBLIC_STATES),
+  currentness: z.enum(['current', 'obsolete', 'unverified']).nullable(),
+  updatedAt: countSchema.nullable(),
+}).strict();
+
+export type ExternalReminderPublicStatus = z.infer<typeof externalReminderPublicStatusSchema>;
+
+export function externalReminderSaveResultSchema<T extends z.ZodTypeAny>(viewSchema: T) {
+  return z.object({
+    applied: externalReminderAppliedSchema.nullable(),
+    current: viewSchema,
+    replayed: z.boolean(),
+  }).strict();
+}
+
 export function externalReminderSettingsCommandCanonicalString(command: ExternalReminderSettingsCommand): string {
   const value = externalReminderSettingsCommandSchema.parse(command);
   return JSON.stringify({

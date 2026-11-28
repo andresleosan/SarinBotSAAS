@@ -45,7 +45,7 @@ function Configuration() {
     {!config.policyReady && !config.capability && <div className="space-y-3"><Notice error={Boolean(config.policyError)}>{config.policyError || 'Comprobando las opciones de reserva…'}</Notice>{config.policyError && <button type="button" className={buttonClass} onClick={config.retryPolicy}>Reintentar clasificación</button>}</div>}
     <OwnerConfigurationWorkspace
       business={business} capability={config.capability} policyReady={config.policyReady} consentActive={config.consentActive} controller={controller}
-      assistantScope={<BusinessAssistantScopeNotice configured={business.sarinConfig.onboardingCompleted} dataMode={config.capability?.dataMode ?? 'general'} representedMinorsEnabled={Boolean(config.capability?.representedMinorsEnabled)} faqHref="/dashboard/faq" />}
+      assistantScope={<BusinessAssistantScopeNotice configured={business.sarinConfig.onboardingCompleted} dataMode={config.capability?.dataMode ?? 'general'} representedMinorsEnabled={Boolean(config.capability?.representedMinorsEnabled)} faqHref="/dashboard/faq" remindersHref="/dashboard/reminders" />}
       logo={business.sarinConfig.onboardingCompleted ? <BusinessLogoField business={business} onSaved={config.onLogoSaved} /> : null}
       assistant={config.capability?.dataMode === 'general' && user ? <ConfigurationAssistant uid={user.uid} business={business} enabled={config.consentActive} draft={controller.session.draft} busy={controller.writeBlocked} onDraft={next => { controller.change(next); controller.go('review'); }} /> : null}
     />

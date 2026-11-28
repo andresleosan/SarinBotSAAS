@@ -16,7 +16,9 @@ import { useWaitlist, validWaitlistDate, type WaitlistBookingHint, type Waitlist
 import type { WaitlistRequestView } from '@/types/waitlist';
 import { Notice, buttonClass, fieldClass } from '@/components/app-shell';
 import { ClientAppointments } from '@/components/client-appointments';
+import { ClientExternalReminderPreference } from '@/components/client-external-reminder-preference';
 import { ClientWaitlistOffer } from '@/components/client-waitlist-offer';
+import { useExternalReminderPreference } from '@/hooks/useExternalReminderPreference';
 import { useClientWaitlistOffer } from '@/hooks/use-client-waitlist-offer';
 import { BookingProposal } from '@/components/booking-proposal';
 import { useDebouncedChat } from '@/hooks/useDebouncedChat';
@@ -78,6 +80,11 @@ function BookingJourney({ business, capability, uid, permitted, policyReady, now
     {structured ? (structuredStarted.current && <StructuredBooking business={business} capability={capability} initialSubjectKind={represented ? 'represented_minor' : 'self'} initialServiceId={initialServiceId} initialBookingHint={initialBookingHint} waitlist={waitlist} onInitialServiceHandled={onInitialServiceHandled} enabled={enabled} onConfirmed={onConfirmed} onLockedChange={setLocked} acquireAction={acquireAction} />) : <GeneralBookingChat business={business} uid={uid} permitted={enabled && capability.dataMode === 'general' && !represented} faqEnabled={permitted && policyReady && capability.dataMode === 'general' && !capability.representedMinorsEnabled && !represented} now={now} onConfirmed={onConfirmed} onLockedChange={setLocked} acquireAction={acquireAction} />}
   </div>;
 }
+function ExternalReminderPreferenceSlot({ businessId, uid, authEpoch, appointments }: { businessId: string; uid: string; authEpoch: number; appointments: Appointment[] }) {
+  const controller = useExternalReminderPreference({ businessId, uid, authEpoch, enabled: true });
+  return <ClientExternalReminderPreference controller={controller} appointments={appointments} />;
+}
+
 type ActionKind = 'appointment' | 'booking' | 'waitlist' | 'reschedule' | 'offer';
 function BookingWorkspace({ business, capability, uid, authEpoch, permitted, policyReady, catalogReady, now, initialServiceId, onInitialServiceHandled }: { business: PublicBusiness; capability: BookingCapability | null; uid: string; authEpoch: number; permitted: boolean; policyReady: boolean; catalogReady: boolean; now: number; initialServiceId?: string; onInitialServiceHandled?: () => void }) {
   const [selectedAppointmentId, setSelectedAppointmentId] = useState<string | undefined>();
@@ -164,7 +171,7 @@ function BookingWorkspace({ business, capability, uid, authEpoch, permitted, pol
     </div>}
     {rescheduleEntry && <div ref={changeStart} role="region" aria-label="Cambio de horario de mi cita" tabIndex={-1} className="scroll-mt-44 rounded-xl focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sarin-blue"><AppointmentReschedule uid={uid} source={rescheduleEntry.source} business={business} capability={capability ?? rescheduleEntry.capability} enabled={permitted && policyReady && catalogReady && Boolean(capability) && !appointmentActionLocked} sourceCurrent={sourceCurrent} onConfirmed={result => changed(rescheduleEntry, result)} onCancel={() => closeReschedule(rescheduleEntry)} onLockedChange={handleRescheduleLock} /></div>}
     {changeNotice && <p role="status" className="rounded-xl border border-sarin-line bg-sarin-paper p-4 text-sm text-sarin-blue">{changeNotice}</p>}
-    <div ref={appointmentsStart} tabIndex={-1} className="scroll-mt-44 rounded-xl focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sarin-blue"><ClientAppointments key={version} businessId={business.id} businessName={business.name} resources={business.resources} services={business.services} userId={uid} now={now} waitlist={waitlist} waitlistResumeEnabled={rebookingEnabled} onWaitlistChoose={chooseWaitlist} onRebook={rebook} rebookingEnabled={rebookingEnabled} onReschedule={reschedule} reschedulingEnabled={reschedulingEnabled} actionsLocked={locked || Boolean(rescheduleEntry) || waitlist.busy || Boolean(actionKind)} acquireAction={acquireAppointment} waitlistOfferContent={<ClientWaitlistOffer controller={offers} now={now} actionsLocked={locked || Boolean(rescheduleEntry) || waitlist.busy || Boolean(actionKind && actionKind !== 'offer')} />} onActionLockChange={handleActionLock} selectedAppointmentId={selectedAppointmentId} watchedAppointmentId={rescheduleEntry?.source.id} onAppointmentVerified={handleAppointmentVerified} /></div>
+    <div ref={appointmentsStart} tabIndex={-1} className="scroll-mt-44 rounded-xl focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sarin-blue"><ClientAppointments key={version} businessId={business.id} businessName={business.name} resources={business.resources} services={business.services} userId={uid} now={now} waitlist={waitlist} waitlistResumeEnabled={rebookingEnabled} onWaitlistChoose={chooseWaitlist} onRebook={rebook} rebookingEnabled={rebookingEnabled} onReschedule={reschedule} reschedulingEnabled={reschedulingEnabled} actionsLocked={locked || Boolean(rescheduleEntry) || waitlist.busy || Boolean(actionKind)} acquireAction={acquireAppointment} waitlistOfferContent={<ClientWaitlistOffer controller={offers} now={now} actionsLocked={locked || Boolean(rescheduleEntry) || waitlist.busy || Boolean(actionKind && actionKind !== 'offer')} />} onActionLockChange={handleActionLock} selectedAppointmentId={selectedAppointmentId} watchedAppointmentId={rescheduleEntry?.source.id} onAppointmentVerified={handleAppointmentVerified} renderExternalReminders={policyReady && capability && capability.dataMode === 'general' && !capability.representedMinorsEnabled ? appointments => <ExternalReminderPreferenceSlot key={`${uid}:${authEpoch}:${business.id}`} businessId={business.id} uid={uid} authEpoch={authEpoch} appointments={appointments} /> : undefined} /></div>
   </>;
 }
 function Island({ slug, initialServiceId, onInitialServiceHandled }: { slug: string; initialServiceId?: string; onInitialServiceHandled?: () => void }) {
