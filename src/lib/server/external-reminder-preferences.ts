@@ -90,14 +90,14 @@ function isConflictError(error: unknown): boolean {
     || Boolean(error && typeof error === 'object' && 'code' in error && error.code === 10);
 }
 
-function readExternalEmailInfraReady(): boolean {
+export function readExternalEmailInfraReady(): boolean {
   const raw = process.env.SARIN_EXTERNAL_EMAIL_INFRA_READY;
   if (raw === undefined || raw === '' || raw === 'false') return false;
   if (raw === 'true') return true;
   throw configInvalid();
 }
 
-function deriveContactSubkey(): Buffer | null {
+export function deriveContactSubkey(): Buffer | null {
   const encoded = process.env.SARIN_EXTERNAL_EMAIL_CONTENT_KEY;
   if (encoded === undefined || encoded === '') return null;
   const master = Buffer.from(encoded, 'base64');
@@ -105,7 +105,7 @@ function deriveContactSubkey(): Buffer | null {
   return Buffer.from(hkdfSync('sha256', master, Buffer.alloc(0), Buffer.from(EXTERNAL_REMINDER_CONTACT_HKDF_INFO, 'utf8'), 32));
 }
 
-function computeEmailFingerprint(canonicalEmail: string, subkey: Buffer): string {
+export function computeEmailFingerprint(canonicalEmail: string, subkey: Buffer): string {
   return createHmac('sha256', subkey).update(canonicalEmail, 'utf8').digest('hex');
 }
 
@@ -183,7 +183,7 @@ function assertRepeatedAuthIdentity(first: ObservedAuthIdentity, second: Observe
   }
 }
 
-function parseSettingsRecord(value: unknown, businessId: string): ExternalReminderSettingsRecord | null {
+export function parseSettingsRecord(value: unknown, businessId: string): ExternalReminderSettingsRecord | null {
   if (value === undefined) return null;
   const parsed = externalReminderSettingsRecordSchema.safeParse(value);
   if (!parsed.success || parsed.data.businessId !== businessId) throw unavailable();

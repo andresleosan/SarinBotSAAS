@@ -177,6 +177,7 @@ export const externalReminderJobSchema = z.object({
   leaseExpiresAt: countSchema.nullable(),
   invalidatedAt: countSchema.nullable(),
   firstAttemptAt: countSchema.nullable(),
+  emailFingerprint: hex64Schema.nullable().optional(),
   authorityFingerprint: hex64Schema.nullable(),
   encryptedPayload: externalReminderEncryptedPayloadSchema.nullable(),
   payloadHash: hex64Schema.nullable(),

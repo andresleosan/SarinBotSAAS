@@ -6,6 +6,7 @@ import { cleanupPlatformSupportRetention } from './platform-support-retention.ts
 import { hasPotentialPlatformWork } from './platform-whatsapp-wake.ts';
 import { handlePlatformAudioOutbound } from './platform-whatsapp-audio.ts';
 import { Container, ContainerProxy, getContainer } from '@cloudflare/containers';
+import { triggerExternalReminderRun } from './external-reminder-run.ts';
 import { handleIdentityOutbound, handlePublicIdentityRequest } from './identity.ts';
 import { handleDataOutbound } from './data.ts';
 import { cleanupPlatformWhatsAppRetentionReport } from './platform-whatsapp-retention.ts';
@@ -111,7 +112,7 @@ export default {
       onProxySuccess: () => dispatchSignal(ctx, recordWorkerBoundarySuccess(env, 'container_proxy')),
     });
   },
-  async scheduled(_controller: ScheduledController, env: CloudflareBindings): Promise<void> {
+  async scheduled(controller: ScheduledController, env: CloudflareBindings): Promise<void> {
     if (recoveryRestricted(env)) return;
     const now = Date.now();
     if (!Number.isSafeInteger(now) || now < 0 || now > 8_640_000_000_000_000) {
@@ -220,6 +221,17 @@ export default {
         await response.body?.cancel();
       } catch {
         // Safe degradation: do not abort scheduled on alert evaluation failure.
+      }
+    }
+
+    if (!maintenance) {
+      try {
+        const scheduledAt = typeof controller?.scheduledTime === 'number' && Number.isSafeInteger(controller.scheduledTime) && controller.scheduledTime >= 0
+          ? controller.scheduledTime
+          : now;
+        await triggerExternalReminderRun({ ...env }, { scheduledAt, now: Date.now() });
+      } catch {
+        // Safe degradation: do not abort scheduled on external reminder trigger failure.
       }
     }
   },

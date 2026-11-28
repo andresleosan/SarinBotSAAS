@@ -259,4 +259,47 @@ describe('external reminder private export and guarded deletion (S11)', () => {
       await runtime.dispose();
     }
   }, 60000);
+
+  it('exports and deletes external jobs with encryptedPayload and preserves daily_budget records', async () => {
+    const runtime = await createDataTestRuntime();
+    const db = createCloudflareDatabase(async command => {
+      const response = await runtime.fetch(command), value = await response.json() as DataReadResult | DataCommitResult;
+      if (!response.ok) throw new StorageError(response.status, (value as unknown as { code: string }).code);
+      return value;
+    });
+    const budgetDoc = {
+      version: 1,
+      kind: 'daily_budget',
+      dayUtc: '2030-01-01',
+      scope: 'business',
+      businessId: 'demo-business',
+      count: 1,
+      limit: 20,
+      updatedAt: now,
+    };
+    const encryptedJob = {
+      ...extJob('demo-alice', 'demo-enc'),
+      state: 'sending',
+      leaseToken: 'lease-enc-1',
+      leaseExpiresAt: now + 90_000,
+      firstAttemptAt: now,
+      attempts: 1,
+      authorityFingerprint: 'e'.repeat(64),
+      payloadHash: 'f'.repeat(64),
+      payloadPurgeAt: now + 88_200_000,
+      encryptedPayload: { version: 1, iv: 'AAAAAAAAAAAAAAAA', tag: 'BBBBBBBBBBBBBBBBBBBBBB==', data: 'CCCC' },
+    };
+    try {
+      await db.collection('externalReminderJobs').doc('job_alice_enc').set(encryptedJob);
+      await db.collection('externalReminderControl').doc('budget_demo').set(budgetDoc);
+
+      const exported = await exportReminderData(db, { businessId: 'demo-business', ownerUid: 'demo-alice' });
+      expect(exported.documents.map(d => d.path)).toEqual([jobPath('job_alice_enc')]);
+      expect(await deleteExportedReminderData(db, exported)).toEqual({ deleted: 1 });
+      expect((await db.collection('externalReminderJobs').doc('job_alice_enc').get()).exists).toBe(false);
+      expect((await db.collection('externalReminderControl').doc('budget_demo').get()).exists).toBe(true);
+    } finally {
+      await runtime.dispose();
+    }
+  }, 60000);
 });

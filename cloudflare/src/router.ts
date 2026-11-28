@@ -23,6 +23,8 @@ const runtimeKeys = [
   'WEEKLY_PRICE_COP', 'FORTNIGHTLY_PRICE_COP', 'MONTHLY_PRICE_COP',
   'SARIN_DATA_BACKEND', 'SARIN_MAINTENANCE', 'SARIN_PUBLIC_BOOKING_ORIGIN', 'PILOT_AI_BUDGET_ENFORCED', 'SARIN_RESOURCE_SCHEDULE_WRITES_ENABLED', 'SARIN_WAITLIST_OFFERS_ENABLED', 'SARIN_TEAM_ACCESS_ENABLED', 'SARIN_OPERATIONAL_ALERTS_ENABLED',
   'SARIN_BACKUP_ENABLED', 'SARIN_BACKUP_HMAC_KEY', 'SARIN_BACKUP_RECIPIENT', 'SARIN_BACKUP_CONFIG_FILE', 'SARIN_BACKUP_PASSWORD_FILE', 'SARIN_BACKUP_SOURCE_SHA',
+  'SARIN_EXTERNAL_EMAIL_PREPARE_ENABLED', 'SARIN_EXTERNAL_EMAIL_SEND_ENABLED', 'SARIN_EXTERNAL_EMAIL_INFRA_READY',
+  'SARIN_EXTERNAL_EMAIL_FROM', 'SARIN_EXTERNAL_EMAIL_ORIGIN', 'SARIN_RESEND_API_KEY', 'SARIN_EXTERNAL_EMAIL_RUN_KEY', 'SARIN_EXTERNAL_EMAIL_CONTENT_KEY',
   'SARIN_RECOVERY_MODE',
 ] as const;
 const publicKeys = ['NEXT_PUBLIC_FIREBASE_API_KEY', 'NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN', 'NEXT_PUBLIC_FIREBASE_PROJECT_ID', 'NEXT_PUBLIC_FIREBASE_APP_ID'] as const;
@@ -50,9 +52,25 @@ export function runtimeEnvironment(input: Record<string, unknown>): Record<strin
   if (recoveryRestricted(input)) {
     for (const key of Object.keys(env)) if (key.endsWith('_ENABLED')) env[key] = 'false';
     env.SARIN_OPERATIONAL_ALERTS_ENABLED = 'false';
+    env.SARIN_EXTERNAL_EMAIL_PREPARE_ENABLED = 'false';
+    env.SARIN_EXTERNAL_EMAIL_SEND_ENABLED = 'false';
+    env.SARIN_EXTERNAL_EMAIL_INFRA_READY = 'false';
     env.SARIN_MAINTENANCE = 'true';
   }
   if (!['true', 'false'].includes(env.SARIN_BACKUP_ENABLED)) throw new Error('El indicador de copia no es válido.');
+  for (const key of ['SARIN_EXTERNAL_EMAIL_PREPARE_ENABLED', 'SARIN_EXTERNAL_EMAIL_SEND_ENABLED', 'SARIN_EXTERNAL_EMAIL_INFRA_READY'] as const) {
+    if (input[key] !== undefined && !['true', 'false'].includes(input[key] as string)) {
+      throw new Error('El indicador de recordatorios por correo no es válido.');
+    }
+  }
+  if (env.SARIN_EXTERNAL_EMAIL_ORIGIN !== undefined) {
+    let extOrigin: URL;
+    try { extOrigin = new URL(env.SARIN_EXTERNAL_EMAIL_ORIGIN); }
+    catch { throw new Error('El origen de recordatorios por correo no es válido.'); }
+    if (extOrigin.protocol !== 'https:' || extOrigin.username || extOrigin.password || extOrigin.search || extOrigin.hash || (extOrigin.pathname !== '/' && extOrigin.pathname !== '')) {
+      throw new Error('El origen de recordatorios por correo no es válido.');
+    }
+  }
   env.SARIN_DATA_BACKEND ??= 'firestore';
   if (!['firestore', 'd1'].includes(env.SARIN_DATA_BACKEND)) throw new Error('El backend de datos no es válido.');
   if (env.SARIN_MAINTENANCE !== undefined && !['true', 'false'].includes(env.SARIN_MAINTENANCE)) throw new Error('El indicador de mantenimiento no es válido.');
@@ -183,7 +201,7 @@ export async function forwardToSingleton(
   try {
     const requestHeaders = new Headers(request.headers);
     for (const name of [...requestHeaders.keys()]) {
-      if (name.startsWith('x-sarin-backup-') || name.startsWith('x-sarin-recovery-') || name.startsWith('x-sarin-ops-')) {
+      if (name.startsWith('x-sarin-backup-') || name.startsWith('x-sarin-recovery-') || name.startsWith('x-sarin-ops-') || name.startsWith('x-sarin-run-')) {
         requestHeaders.delete(name);
       }
     }
