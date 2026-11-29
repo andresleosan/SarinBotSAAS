@@ -246,4 +246,28 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('Firestore rules on real e
         await assertFails(getDocs(collection(db, `businesses/one/${child}`)));
       }
     }
+  });
+  it('keeps external reminder settings, preferences, jobs and control private from every browser principal', async () => {
+    await environment.withSecurityRulesDisabled(async context => {
+      await setDoc(doc(context.firestore(), 'businesses/one/externalReminderSettings/current'), { version: 1, businessId: 'one', revision: 1, enabled: false, updatedAt: 1, ownerUid: 'owner-one', noticeVersion: null });
+      await setDoc(doc(context.firestore(), 'businesses/one/externalReminderPreferences/synthetic'), { version: 1, businessId: 'one', uid: 'customer', revision: 1, enabled: false, channel: 'email', purpose: 'appointment_reminder', offsetMinutes: 1440, emailFingerprint: null, authCutoff: null, anchors: null, noticeVersion: null, acceptedAt: null, updatedAt: 1 });
+      await setDoc(doc(context.firestore(), 'externalReminderJobs/synthetic'), { version: 1, businessId: 'one', appointmentId: 'mine', uid: 'customer', state: 'pending' });
+      await setDoc(doc(context.firestore(), 'externalReminderControl/synthetic'), { version: 1, kind: 'run_lease', runId: 'run-1', leaseToken: 'tok-1', acquiredAt: 1, expiresAt: 2, updatedAt: 1 });
+    });
+    for (const context of [environment.unauthenticatedContext(), environment.authenticatedContext('customer'), environment.authenticatedContext('owner-one'), environment.authenticatedContext('other-account'), environment.authenticatedContext('stale-admin', { role: 'superadmin', isSuperadmin: true })]) {
+      const db = context.firestore();
+      for (const path of [
+        'businesses/one/externalReminderSettings/current',
+        'businesses/one/externalReminderPreferences/synthetic',
+        'externalReminderJobs/synthetic',
+        'externalReminderControl/synthetic',
+      ]) {
+        const ref = doc(db, path);
+        await assertFails(getDoc(ref));
+        await assertFails(getDocs(collection(db, path.split('/').slice(0, -1).join('/'))));
+        await assertFails(setDoc(ref, { enabled: true }));
+        await assertFails(updateDoc(ref, { enabled: true }));
+        await assertFails(deleteDoc(ref));
+      }
+    }
   });});

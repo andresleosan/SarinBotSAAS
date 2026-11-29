@@ -835,4 +835,188 @@ describe('external reminder runner & recoverable transport (R1-S11-03)', () => {
     expect(deadlinePosts).toBe(0);
     expect(deadlineSummary.attempted).toBe(0);
   });
+
+  it('rollback without sending disables dispatch, keeps cleanup/reconciliation/invalidation/opt-out active, and never restores quotas or appointments', async () => {
+    const trialBusiness: Business = {
+      ...demoBusiness,
+      id: 'demo-s11-rollback',
+      slug: 'demo-s11-rollback',
+      subscription: {
+        status: 'trial',
+        trialEndsAt: 0,
+        currentPeriodEndsAt: 0,
+        paidTrial: { paymentId: 'demo-pay-rb', activatedAt: baseNow - 86_400_000, appointmentLimit: 10, appointmentsUsed: 1 },
+      },
+    };
+    await primaryDb.collection('businesses').doc(trialBusiness.id).set(trialBusiness);
+    await primaryDb.collection('serverSettings').doc(bookingDataPolicyKey(trialBusiness.id)).set({
+      ...generalPolicyDoc,
+      businessId: trialBusiness.id,
+    });
+    authUsers.set('demo-owner', { uid: 'demo-owner', email: 'owner@demo.test', emailVerified: true, disabled: false, tokensValidAfterTime: '2030-01-01T00:00:00.000Z' });
+    authUsers.set('demo-client', { uid: 'demo-client', email: 'client@demo.test', emailVerified: true, disabled: false, tokensValidAfterTime: '2030-01-01T00:00:00.000Z' });
+    await acceptSyntheticConsent(primaryDb, 'demo-owner');
+    await acceptSyntheticConsent(primaryDb, 'demo-client', trialBusiness);
+
+    vi.stubEnv('SARIN_EXTERNAL_EMAIL_INFRA_READY', 'true');
+    vi.stubEnv('SARIN_EXTERNAL_EMAIL_PREPARE_ENABLED', 'true');
+    vi.stubEnv('SARIN_EXTERNAL_EMAIL_CONTENT_KEY', CONTENT_KEY);
+
+    await saveOwnerExternalReminderSettings(makeActor('demo-owner'), trialBusiness.id, {
+      requestId: 'req-rb-owner-enable',
+      expectedRevision: 0,
+      enabled: true,
+      noticeVersion: EXTERNAL_REMINDER_NOTICE_VERSION,
+      reviewed: true,
+    }, primaryDb);
+    const prefSaved = await saveExternalReminderPreference(makeActor('demo-client', 'client@demo.test'), trialBusiness.id, {
+      requestId: 'req-rb-client-enable',
+      expectedRevision: 0,
+      enabled: true,
+      noticeVersion: EXTERNAL_REMINDER_NOTICE_VERSION,
+      reviewed: true,
+    }, primaryDb);
+
+    const pendingAppt = { ...makeAppointment('demo-rb-pending', baseNow + 48 * 3_600_000), tenantId: trialBusiness.id };
+    const expiredSendingAppt = { ...makeAppointment('demo-rb-expired', baseNow + 24 * 3_600_000 - 3_600_000), tenantId: trialBusiness.id };
+    const acceptedAppt = { ...makeAppointment('demo-rb-accepted', baseNow + 24 * 3_600_000), tenantId: trialBusiness.id };
+
+    for (const appt of [pendingAppt, expiredSendingAppt, acceptedAppt]) {
+      await primaryDb.collection('businesses').doc(trialBusiness.id).collection('appointments').doc(appt.id).set(appt);
+    }
+    const { prepareExternalReminderJob, readExternalReminderStatus } = await import('@/lib/server/external-reminder-jobs');
+    const prefRecord = (await primaryDb.collection('businesses').doc(trialBusiness.id).collection('externalReminderPreferences')
+      .doc(externalReminderPreferenceDocId(trialBusiness.id, 'demo-client')).get()).data() as Parameters<typeof prepareExternalReminderJob>[2]['preference'];
+
+    await primaryDb.runTransaction(async tx => {
+      const staged = await prepareExternalReminderJob(tx, primaryDb, {
+        business: trialBusiness,
+        appointment: pendingAppt,
+        bookingPolicy: { policy: generalPolicyDoc, capability: generalCapability },
+        preference: prefRecord,
+        now: baseNow,
+      });
+      staged.apply();
+    });
+
+    const expiredOcc = externalReminderOccurrenceForAppointment(expiredSendingAppt);
+    const expiredJobId = externalReminderJobId(trialBusiness.id, expiredOcc);
+    const expiredJob: ExternalReminderJob = {
+      version: 1,
+      businessId: trialBusiness.id,
+      appointmentId: expiredSendingAppt.id,
+      uid: 'demo-client',
+      occurrence: expiredOcc,
+      dueAt: expiredOcc.sourceStartAt - EXTERNAL_REMINDER_LEAD_MS,
+      expiresAt: expiredOcc.sourceStartAt - EXTERNAL_REMINDER_LEAD_MS + EXTERNAL_REMINDER_WINDOW_MS,
+      state: 'sending',
+      createdAt: baseNow - 5_000_000,
+      updatedAt: baseNow - 2_000_000,
+      nextAttemptAt: null,
+      attempts: 1,
+      leaseToken: 'lease-rb-expired',
+      leaseExpiresAt: baseNow - 1_000_000,
+      invalidatedAt: null,
+      firstAttemptAt: baseNow - 2_000_000,
+      emailFingerprint: prefRecord!.emailFingerprint,
+      authorityFingerprint: 'a'.repeat(64),
+      encryptedPayload: { version: 1, iv: 'AAAAAAAAAAAAAAAA', tag: 'BBBBBBBBBBBBBBBBBBBBBB==', data: 'CCCC' },
+      payloadHash: 'b'.repeat(64),
+      providerId: null,
+      acceptedAt: null,
+      checkAttempts: 0,
+      nextCheckAt: null,
+      reason: null,
+      deliveryState: 'unverified',
+      deliveryUpdatedAt: null,
+      hadAmbiguousAttempt: true,
+      payloadPurgeAt: baseNow - 1,
+      purgeAt: expiredOcc.sourceStartAt + 30 * 86_400_000,
+    };
+    await primaryDb.collection('externalReminderJobs').doc(expiredJobId).set(expiredJob);
+
+    const acceptedOcc = externalReminderOccurrenceForAppointment(acceptedAppt);
+    const acceptedJobId = externalReminderJobId(trialBusiness.id, acceptedOcc);
+    const acceptedJob: ExternalReminderJob = {
+      ...expiredJob,
+      appointmentId: acceptedAppt.id,
+      occurrence: acceptedOcc,
+      dueAt: acceptedOcc.sourceStartAt - EXTERNAL_REMINDER_LEAD_MS,
+      expiresAt: acceptedOcc.sourceStartAt - EXTERNAL_REMINDER_LEAD_MS + EXTERNAL_REMINDER_WINDOW_MS,
+      state: 'accepted',
+      leaseToken: null,
+      leaseExpiresAt: null,
+      encryptedPayload: null,
+      payloadHash: 'c'.repeat(64),
+      providerId: 'resend_rb_accepted_1',
+      acceptedAt: baseNow - 1_000_000,
+      checkAttempts: 0,
+      nextCheckAt: baseNow,
+      deliveryState: 'unverified',
+      hadAmbiguousAttempt: false,
+      payloadPurgeAt: null,
+      purgeAt: acceptedOcc.sourceStartAt + 30 * 86_400_000,
+    };
+    await primaryDb.collection('externalReminderJobs').doc(acceptedJobId).set(acceptedJob);
+
+    // Rollback without sending: flip all 3 flags false while keeping readers, invalidation hooks, cleanup, and indexes active
+    vi.stubEnv('SARIN_EXTERNAL_EMAIL_SEND_ENABLED', 'false');
+    vi.stubEnv('SARIN_EXTERNAL_EMAIL_PREPARE_ENABLED', 'false');
+    vi.stubEnv('SARIN_EXTERNAL_EMAIL_INFRA_READY', 'false');
+
+    const rollbackSummary = await runExternalReminderTick({ runId: '00000000-0000-4000-8000-000000000801', now: baseNow }, {
+      db: primaryDb,
+      auth: makeAuthReader(),
+      provider: {
+        send: async () => { throw new Error('must not POST during send=false rollback'); },
+        readEvent: async providerId => ({ outcome: 'known', providerId, deliveryState: 'delivered' }),
+      },
+      clock: () => baseNow,
+      sleep: async () => {},
+      env: makeEnv({
+        SARIN_EXTERNAL_EMAIL_SEND_ENABLED: 'false',
+        SARIN_EXTERNAL_EMAIL_PREPARE_ENABLED: 'false',
+        SARIN_EXTERNAL_EMAIL_INFRA_READY: 'false',
+      }),
+    });
+    expect(rollbackSummary.attempted).toBe(0);
+    expect(rollbackSummary.accepted).toBe(0);
+    expect(rollbackSummary.purged).toBeGreaterThanOrEqual(1);
+    expect(rollbackSummary.reconciled).toBe(1);
+
+    const purgedSending = parseExternalReminderJob((await primaryDb.collection('externalReminderJobs').doc(expiredJobId).get()).data(), { jobId: expiredJobId });
+    expect(purgedSending.state).toBe('unknown');
+    expect(purgedSending.encryptedPayload).toBeNull();
+    expect(purgedSending.payloadPurgeAt).toBeNull();
+
+    const reconciledAccepted = parseExternalReminderJob((await primaryDb.collection('externalReminderJobs').doc(acceptedJobId).get()).data(), { jobId: acceptedJobId });
+    expect(reconciledAccepted.deliveryState).toBe('delivered');
+    expect(reconciledAccepted.providerId).toBe('resend_rb_accepted_1');
+
+    // Reader and opt-out remain available during rollback
+    expect(await readExternalReminderStatus(makeActor('demo-client', 'client@demo.test'), trialBusiness.id, acceptedAppt.id, primaryDb)).toMatchObject({
+      state: 'delivered',
+      currentness: 'current',
+    });
+    const disabledPref = await saveExternalReminderPreference(makeActor('demo-client', 'client@demo.test'), trialBusiness.id, {
+      requestId: 'req-rb-client-disable',
+      expectedRevision: prefSaved.current.revision,
+      enabled: false,
+      noticeVersion: EXTERNAL_REMINDER_NOTICE_VERSION,
+      reviewed: true,
+    }, primaryDb);
+    expect(disabledPref.current.enabled).toBe(false);
+
+    // Current binary still invalidates pending jobs on cancel even with flags false, and never restores paid_trial quota
+    const { cancelAppointment } = await import('@/lib/server/bookings');
+    await cancelAppointment({ uid: 'demo-client' }, trialBusiness.id, pendingAppt.id, secondaryDb);
+    const pendingId = externalReminderJobId(trialBusiness.id, externalReminderOccurrenceForAppointment(pendingAppt));
+    const cancelledJob = parseExternalReminderJob((await primaryDb.collection('externalReminderJobs').doc(pendingId).get()).data(), { jobId: pendingId });
+    expect(cancelledJob.state).toBe('suppressed');
+    expect(cancelledJob.invalidatedAt).toBe(baseNow);
+
+    const afterRollbackBiz = (await primaryDb.collection('businesses').doc(trialBusiness.id).get()).data() as Business;
+    expect(afterRollbackBiz.subscription.paidTrial?.appointmentsUsed).toBe(1);
+    expect((await primaryDb.collection('businesses').doc(trialBusiness.id).collection('appointments').get()).size).toBe(3);
+  });
 });

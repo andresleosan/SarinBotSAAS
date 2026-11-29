@@ -1,4 +1,7 @@
 import { readFileSync } from 'node:fs';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DecodedIdToken } from 'firebase-admin/auth';
 import type { Appointment, Business } from '@/types/firestore';
@@ -14,11 +17,18 @@ import { createBookingProposal, confirmBookingProposalDetailed } from '@/lib/ser
 import { prepareOwnerReschedule, readOwnerRescheduleSource, confirmOwnerReschedule } from '@/lib/server/owner-rescheduling';
 import { updateAppointmentAttendance } from '@/lib/server/appointment-attendance';
 import { createOwnerWaitlistOffer, prepareClientWaitlistOffer, confirmClientWaitlistOffer } from '@/lib/server/waitlist-offers';
-import { saveExternalReminderPreference } from '@/lib/server/external-reminder-preferences';
+import { saveExternalReminderPreference, externalReminderPreferenceDocId, computeEmailFingerprint, deriveContactSubkey } from '@/lib/server/external-reminder-preferences';
+import { saveReminderPreference, readAppointmentReminders, markAppointmentReminderSeen } from '@/lib/server/appointment-reminders';
+import { externalReminderJobId, externalReminderOccurrenceForAppointment, parseExternalReminderJob } from '@/lib/server/external-reminder-jobs';
+import { buildFrozenExternalEmail, deriveExternalEmailPayloadKey, encryptExternalReminderPayload, hashFrozenExternalEmail } from '@/lib/server/external-reminder-provider';
+import { dailyBudgetDocId } from '@/lib/server/external-reminder-runner';
+import { classifyBackupDocument, recoveryMigrationInventory, sanitizeBackupSql, verifySanitizedSql } from '../scripts/lib/recovery-backup.mjs';
+import { verifyD1Backup } from '../scripts/verify-d1-backup.mjs';
+import { recoveryManifest, recoveryMigrations, recoveryNow, recoverySha, recoverySql } from './recovery-backup-fixtures';
 import { acceptSyntheticConsent } from './consent-fixtures';
 import { subjectAdmin } from './represented-booking-contract';
 import { waitlistOffersFixture } from './waitlist-offers-contract';
-import { EXTERNAL_REMINDER_NOTICE_VERSION, type ExternalReminderJob } from '../shared/external-appointment-reminders';
+import { EXTERNAL_REMINDER_LEAD_MS, EXTERNAL_REMINDER_NOTICE_VERSION, EXTERNAL_REMINDER_OFFSET_MINUTES, EXTERNAL_REMINDER_WINDOW_MS, type ExternalReminderJob } from '../shared/external-appointment-reminders';
 
 const now = Date.parse('2030-01-01T12:00:00Z');
 const CONTENT_KEY = Buffer.alloc(32, 4).toString('base64');
@@ -414,5 +424,409 @@ describe('external reminder booking D1 integration', () => {
       intakeAnswers: {},
     }, 'demo-flag-off-booking', primaryDb);
     expect((await primaryDb.collection('externalReminderJobs').get()).size).toBe(1);
+  }, 60000);
+
+  function assertReadBeforeWrite(handle: Database): Database {
+    return {
+      collection: name => handle.collection(name),
+      runTransaction: (callback, options) => handle.runTransaction(tx => {
+        let wrote = false;
+        const guardedTx = new Proxy(tx, {
+          get(target, key) {
+            if (key === 'get') {
+              return (...args: unknown[]) => {
+                if (wrote) throw new Error('READ_AFTER_WRITE_VIOLATION');
+                return Reflect.apply(Reflect.get(target, key) as (...a: unknown[]) => unknown, target, args);
+              };
+            }
+            if (key === 'set' || key === 'create' || key === 'update' || key === 'delete') {
+              return (...args: unknown[]) => {
+                wrote = true;
+                return Reflect.apply(Reflect.get(target, key) as (...a: unknown[]) => unknown, target, args);
+              };
+            }
+            return Reflect.get(target, key);
+          },
+        }) as Transaction;
+        return callback(guardedTx);
+      }, options),
+    };
+  }
+
+  it('enforces read-before-write across S11/S07/S09/S10/Attendance and preserves in-app reminders with flags false and 0 external HTTP calls', async () => {
+    const guardedPrimary = assertReadBeforeWrite(primaryDb);
+    const guardedSecondary = assertReadBeforeWrite(secondaryDb);
+
+    // Probe self-check: write followed by read must trigger READ_AFTER_WRITE_VIOLATION
+    await expect(guardedPrimary.runTransaction(async tx => {
+      tx.set(guardedPrimary.collection('businesses').doc('probe-rbw'), { id: 'probe-rbw' });
+      await tx.get(guardedPrimary.collection('businesses').doc('probe-rbw'));
+    })).rejects.toThrow('READ_AFTER_WRITE_VIOLATION');
+
+    const business = await seedD1Scenario(guardedPrimary);
+    const appt = await createAppointment({ uid: 'demo-client', name: 'Cliente', email: 'demo-client@demo.test' }, business.id, {
+      dateKey: '2030-01-07',
+      startTimeStr: '09:00',
+      serviceId: 'demo-cut',
+      resourceId: 'demo-chair',
+      clientPhone: '573001112233',
+      intakeAnswers: {},
+    }, 'demo-rbw-create', guardedPrimary);
+
+    const clientProp = await createAppointmentRescheduleProposal({ uid: 'demo-client' }, business.id, {
+      appointmentId: appt.id,
+      sourceRevision: 0,
+      requestId: 'demo-rbw-client-res',
+      selection: { dateKey: '2030-01-07', startTimeStr: '10:00', resourceId: 'demo-chair' },
+    }, guardedSecondary);
+    await confirmBookingProposalDetailed({ uid: 'demo-client' }, business.id, clientProp.id, { clientPhone: null, intakeAnswers: {} }, guardedSecondary);
+
+    const source = await readOwnerRescheduleSource({ uid: 'demo-owner' }, business.id, appt.id, guardedPrimary);
+    const ownerProp = (await prepareOwnerReschedule({ uid: 'demo-owner' }, business.id, appt.id, {
+      ...source.expectation,
+      requestId: 'demo-rbw-owner-res',
+      selection: { dateKey: '2030-01-07', startTimeStr: '11:00', resourceId: 'demo-chair' },
+    }, guardedPrimary)).proposal;
+    const ownerConfirm = await confirmOwnerReschedule({ uid: 'demo-owner' }, business.id, ownerProp.id, guardedSecondary);
+
+    vi.mocked(Date.now).mockReturnValue(ownerConfirm.appointment.reservedUntilAt);
+    await updateAppointmentAttendance({ uid: 'demo-owner' }, business.id, appt.id, {
+      requestId: 'demo-rbw-att',
+      expectedRevision: 0,
+      expectedRescheduleRevision: 2,
+      expectedStatus: 'confirmed',
+      status: 'completed',
+    }, guardedPrimary);
+
+    // Flags off: in-app reminders, booking, reschedule, and cancel work with zero external fetch calls
+    vi.mocked(Date.now).mockReturnValue(now);
+    vi.stubEnv('SARIN_EXTERNAL_EMAIL_PREPARE_ENABLED', 'false');
+    vi.stubEnv('SARIN_EXTERNAL_EMAIL_SEND_ENABLED', 'false');
+    vi.stubEnv('SARIN_EXTERNAL_EMAIL_INFRA_READY', 'false');
+
+    const originalFetch = globalThis.fetch;
+    const externalFetchCalls: string[] = [];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (!url.startsWith('http://127.0.0.1') && !url.startsWith('http://localhost')) {
+        externalFetchCalls.push(url);
+      }
+      return originalFetch(input, init);
+    });
+
+    try {
+      // Create an appointment within 24h (2030-01-01 12:00 COT = 17:00Z, 5h after now=12:00Z)
+      const nearAppt = await createAppointment({ uid: 'demo-client', name: 'Cliente', email: 'demo-client@demo.test' }, business.id, {
+        dateKey: '2030-01-01',
+        startTimeStr: '12:00',
+        serviceId: 'demo-cut',
+        resourceId: 'demo-chair',
+        clientPhone: '573001112233',
+        intakeAnswers: {},
+      }, 'demo-flags-off-near', guardedPrimary);
+      const jobsBefore = (await guardedPrimary.collection('externalReminderJobs').get()).size;
+
+      await saveReminderPreference({ uid: 'demo-client' }, business.id, { enabled: true, expectedRevision: 0 }, guardedPrimary);
+      const reminders = await readAppointmentReminders({ uid: 'demo-client' }, business.id, guardedPrimary);
+      expect(reminders.reminders).toHaveLength(1);
+      expect(reminders.reminders[0].appointmentId).toBe(nearAppt.id);
+
+      const seen = await markAppointmentReminderSeen({ uid: 'demo-client' }, business.id, {
+        appointmentId: nearAppt.id,
+        sourceRevision: 0,
+        sourceStartAt: nearAppt.startAt,
+        offsetMinutes: 1440,
+      }, guardedSecondary);
+      expect(seen.reminder.seenAt).toBe(now);
+
+      await cancelAppointment({ uid: 'demo-client' }, business.id, nearAppt.id, guardedPrimary);
+      expect((await guardedPrimary.collection('externalReminderJobs').get()).size).toBe(jobsBefore);
+      expect(externalFetchCalls).toEqual([]);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  }, 60000);
+
+  it('synthetic D1 backup and restore preserves settings, preferences, jobs/tombstones, receipts and quotas without leaking ciphertext or enabling execution', async () => {
+    const contactSubkey = deriveContactSubkey()!;
+    const payloadKey = deriveExternalEmailPayloadKey({ SARIN_EXTERNAL_EMAIL_CONTENT_KEY: CONTENT_KEY });
+    const emailFp = computeEmailFingerprint('client@demo.test', contactSubkey);
+
+    const backupBiz: Business = {
+      ...demoBusiness,
+      subscription: {
+        status: 'trial',
+        trialEndsAt: 0,
+        currentPeriodEndsAt: 0,
+        paidTrial: { paymentId: 'demo-pay-bk', activatedAt: recoveryNow - 86_400_000, appointmentLimit: 10, appointmentsUsed: 2 },
+      },
+    };
+    const apptStart = recoveryNow + 48 * 3_600_000;
+    const appt: Appointment = {
+      id: 'demo-bk-appt',
+      tenantId: backupBiz.id,
+      dateKey: '2030-01-07',
+      startTimeStr: '09:00',
+      endTimeStr: '09:30',
+      startAt: apptStart,
+      endAt: apptStart + 1_800_000,
+      reservedUntilAt: apptStart + 2_700_000,
+      type: 'appointment',
+      resourceId: 'demo-chair',
+      serviceId: 'demo-cut',
+      serviceName: 'Corte',
+      price: 30000,
+      client: { uid: 'demo-client', name: 'Cliente', email: 'client@demo.test', phone: '+573001112233', intakeAnswers: {} },
+      status: 'confirmed',
+      createdBy: 'sarin_client',
+      createdAt: recoveryNow - 1000,
+    };
+
+    const settingsDoc = {
+      version: 1,
+      businessId: backupBiz.id,
+      revision: 1,
+      enabled: true,
+      updatedAt: recoveryNow - 1000,
+      ownerUid: backupBiz.ownerUid,
+      noticeVersion: EXTERNAL_REMINDER_NOTICE_VERSION,
+    };
+    const prefId = externalReminderPreferenceDocId(backupBiz.id, 'demo-client');
+    const prefDoc = {
+      version: 1,
+      businessId: backupBiz.id,
+      uid: 'demo-client',
+      revision: 1,
+      enabled: true,
+      channel: 'email' as const,
+      purpose: 'appointment_reminder' as const,
+      offsetMinutes: EXTERNAL_REMINDER_OFFSET_MINUTES,
+      emailFingerprint: emailFp,
+      authCutoff: recoveryNow - 3_600_000,
+      anchors: {
+        account: { revision: 1, fingerprint: 'a'.repeat(64), receiptId: 'rcpt_acc' },
+        business: { revision: 1, fingerprint: 'b'.repeat(64), receiptId: 'rcpt_biz' },
+      },
+      noticeVersion: EXTERNAL_REMINDER_NOTICE_VERSION,
+      acceptedAt: recoveryNow - 1000,
+      updatedAt: recoveryNow - 1000,
+    };
+
+    const baseJob = (suffix: string, rev: number): ExternalReminderJob => {
+      const occ = { appointmentId: `${appt.id}_${suffix}`, sourceRevision: rev, sourceStartAt: apptStart, offsetMinutes: EXTERNAL_REMINDER_OFFSET_MINUTES };
+      const dueAt = apptStart - EXTERNAL_REMINDER_LEAD_MS;
+      return {
+        version: 1,
+        businessId: backupBiz.id,
+        appointmentId: occ.appointmentId,
+        uid: 'demo-client',
+        occurrence: occ,
+        dueAt,
+        expiresAt: dueAt + EXTERNAL_REMINDER_WINDOW_MS,
+        state: 'pending',
+        createdAt: recoveryNow - 500,
+        updatedAt: recoveryNow - 500,
+        nextAttemptAt: dueAt,
+        attempts: 0,
+        leaseToken: null,
+        leaseExpiresAt: null,
+        invalidatedAt: null,
+        firstAttemptAt: null,
+        emailFingerprint: emailFp,
+        authorityFingerprint: null,
+        encryptedPayload: null,
+        payloadHash: null,
+        providerId: null,
+        acceptedAt: null,
+        checkAttempts: 0,
+        nextCheckAt: null,
+        reason: null,
+        deliveryState: 'unverified',
+        deliveryUpdatedAt: null,
+        hadAmbiguousAttempt: false,
+        payloadPurgeAt: null,
+        purgeAt: apptStart + 30 * 86_400_000,
+      };
+    };
+
+    const pendingJob = baseJob('pending', 0);
+    const pendingId = externalReminderJobId(backupBiz.id, pendingJob.occurrence);
+
+    const sendingBase = baseJob('sending', 0);
+    const sendingId = externalReminderJobId(backupBiz.id, sendingBase.occurrence);
+    const frozen = buildFrozenExternalEmail({
+      from: 'Sarin <avisos@mail.example.test>',
+      to: 'client@demo.test',
+      origin: 'https://sarinbotsaas.pages.dev',
+      businessSlug: backupBiz.slug,
+    });
+    const encrypted = encryptExternalReminderPayload(frozen, `externalReminderJobs/${sendingId}`, payloadKey);
+    const sendingJob: ExternalReminderJob = {
+      ...sendingBase,
+      state: 'sending',
+      nextAttemptAt: null,
+      attempts: 1,
+      leaseToken: 'secret-lease-token-sentinel',
+      leaseExpiresAt: recoveryNow + 90_000,
+      firstAttemptAt: recoveryNow - 100,
+      authorityFingerprint: 'c'.repeat(64),
+      encryptedPayload: encrypted,
+      payloadHash: hashFrozenExternalEmail(frozen),
+      payloadPurgeAt: sendingBase.expiresAt,
+    };
+
+    const acceptedJob: ExternalReminderJob = {
+      ...baseJob('accepted', 0),
+      state: 'accepted',
+      nextAttemptAt: null,
+      attempts: 1,
+      firstAttemptAt: recoveryNow - 200,
+      authorityFingerprint: 'c'.repeat(64),
+      payloadHash: 'd'.repeat(64),
+      providerId: 'resend_bk_1',
+      acceptedAt: recoveryNow - 150,
+      checkAttempts: 1,
+      deliveryState: 'delivered',
+      deliveryUpdatedAt: recoveryNow - 50,
+    };
+    const acceptedId = externalReminderJobId(backupBiz.id, acceptedJob.occurrence);
+
+    const suppressedJob: ExternalReminderJob = {
+      ...baseJob('suppressed', 0),
+      state: 'suppressed',
+      nextAttemptAt: null,
+      invalidatedAt: recoveryNow - 10,
+      reason: 'appointment_cancelled',
+    };
+    const suppressedId = externalReminderJobId(backupBiz.id, suppressedJob.occurrence);
+
+    const unknownJob: ExternalReminderJob = {
+      ...baseJob('unknown', 0),
+      state: 'unknown',
+      nextAttemptAt: null,
+      attempts: 1,
+      hadAmbiguousAttempt: true,
+      reason: 'provider_ambiguous',
+    };
+    const unknownId = externalReminderJobId(backupBiz.id, unknownJob.occurrence);
+
+    const cmdReceiptDoc = {
+      version: 1,
+      kind: 'command_receipt',
+      purpose: 'preference',
+      businessId: backupBiz.id,
+      actorUid: 'demo-client',
+      requestId: 'req-bk-pref-1',
+      commandFingerprint: 'e'.repeat(64),
+      applied: { requestId: 'req-bk-pref-1', revision: 1, commandFingerprint: 'e'.repeat(64) },
+      createdAt: recoveryNow - 1000,
+    };
+    const budgetDoc = {
+      version: 1,
+      kind: 'daily_budget',
+      dayUtc: '2026-11-02',
+      scope: 'business',
+      businessId: backupBiz.id,
+      count: 3,
+      limit: 20,
+      updatedAt: recoveryNow - 100,
+    };
+    const runLeaseDoc = {
+      version: 1,
+      kind: 'run_lease',
+      runId: 'run-bk-1',
+      leaseToken: 'secret-run-lease-sentinel',
+      acquiredAt: recoveryNow - 50,
+      expiresAt: recoveryNow + 90_000,
+      updatedAt: recoveryNow - 50,
+    };
+
+    const docs = [
+      { path: `businesses/${backupBiz.id}`, data: backupBiz },
+      { path: `businesses/${backupBiz.id}/appointments/${appt.id}`, data: appt },
+      { path: `businesses/${backupBiz.id}/externalReminderSettings/current`, data: settingsDoc },
+      { path: `businesses/${backupBiz.id}/externalReminderPreferences/${prefId}`, data: prefDoc },
+      { path: `externalReminderJobs/${pendingId}`, data: pendingJob },
+      { path: `externalReminderJobs/${sendingId}`, data: sendingJob },
+      { path: `externalReminderJobs/${acceptedId}`, data: acceptedJob },
+      { path: `externalReminderJobs/${suppressedId}`, data: suppressedJob },
+      { path: `externalReminderJobs/${unknownId}`, data: unknownJob },
+      { path: 'externalReminderControl/rcpt_bk_1', data: cmdReceiptDoc },
+      { path: `externalReminderControl/${dailyBudgetDocId('2026-11-02', 'business', backupBiz.id)}`, data: budgetDoc },
+      { path: 'externalReminderControl/dispatch', data: runLeaseDoc },
+    ];
+
+    // Fail-closed classification check: unexpected fields on all 4 S11 collections must throw D1_BACKUP_UNCLASSIFIED
+    for (const [path, data] of [
+      [`businesses/${backupBiz.id}/externalReminderSettings/current`, settingsDoc],
+      [`businesses/${backupBiz.id}/externalReminderPreferences/${prefId}`, prefDoc],
+      [`externalReminderJobs/${pendingId}`, pendingJob],
+      ['externalReminderControl/rcpt_bk_1', cmdReceiptDoc],
+    ] as const) {
+      expect(() => classifyBackupDocument(path, { ...data, unexpectedSecret: 'PRIVATE' }, recoveryNow)).toThrow('D1_BACKUP_UNCLASSIFIED');
+    }
+
+    const sanitized = sanitizeBackupSql({
+      sql: recoverySql(docs),
+      now: recoveryNow,
+      migrations: recoveryMigrations,
+      sourceSha: recoverySha,
+    });
+    const sqlText = sanitized.sql.toString('utf8');
+    expect(sqlText).not.toContain(encrypted.data);
+    expect(sqlText).not.toContain('secret-lease-token-sentinel');
+    expect(sqlText).not.toContain('secret-run-lease-sentinel');
+    verifySanitizedSql(sanitized.sql, sanitized.sanitization);
+
+    const backupDir = await mkdtemp(join(tmpdir(), 'sarin-s11-bk-'));
+    try {
+      await writeFile(join(backupDir, 'sarin-bot-data.sql'), sanitized.sql, { mode: 0o600 });
+      await writeFile(join(backupDir, 'export-manifest.json'), JSON.stringify(sanitized.exportManifest), { mode: 0o600 });
+
+      const manifest = recoveryManifest(sanitized.sanitization);
+      let restoredRows = new Map<string, Record<string, unknown>>();
+      const verified = await verifyD1Backup(backupDir, {
+        expectedManifest: manifest,
+        expected: { sourceSha: recoverySha, migrations: recoveryMigrationInventory(), protocols: { quota: 2 } },
+        inspectLocal: async (local: { db: { prepare(sql: string): { all(): Promise<{ results: Array<{ path: string; data: string }> }> } } }) => {
+          const all = await local.db.prepare('SELECT path, data FROM app_documents ORDER BY path').all();
+          restoredRows = new Map(all.results.map(r => [r.path, JSON.parse(r.data) as Record<string, unknown>]));
+        },
+      });
+
+      expect(verified.ok).toBe(true);
+      expect(verified.integrity).toBe('ok');
+      expect((restoredRows.get(`businesses/${backupBiz.id}`) as unknown as Business).subscription.paidTrial?.appointmentsUsed).toBe(2);
+      expect(restoredRows.get(`businesses/${backupBiz.id}/appointments/${appt.id}`)).toEqual(appt);
+      expect(restoredRows.get(`businesses/${backupBiz.id}/externalReminderSettings/current`)).toEqual(settingsDoc);
+      expect(restoredRows.get(`businesses/${backupBiz.id}/externalReminderPreferences/${prefId}`)).toEqual(prefDoc);
+      expect(restoredRows.get('externalReminderControl/rcpt_bk_1')).toEqual(cmdReceiptDoc);
+      expect(restoredRows.get(`externalReminderControl/${dailyBudgetDocId('2026-11-02', 'business', backupBiz.id)}`)).toEqual(budgetDoc);
+
+      // Restored jobs and run_lease are wrapped as non-executable backupControl with secrets scrubbed
+      const restoredSending = restoredRows.get(`externalReminderJobs/${sendingId}`) as { backupControl: { version: number; executable: boolean }; value: ExternalReminderJob };
+      expect(restoredSending.backupControl).toEqual({ version: 1, executable: false });
+      expect(restoredSending.value.encryptedPayload).toBeNull();
+      expect(restoredSending.value.leaseToken).toBeNull();
+      expect(() => parseExternalReminderJob(restoredSending, { jobId: sendingId })).toThrow();
+
+      const restoredAccepted = restoredRows.get(`externalReminderJobs/${acceptedId}`) as { backupControl: { executable: boolean }; value: ExternalReminderJob };
+      expect(restoredAccepted.value.providerId).toBe('resend_bk_1');
+      expect(restoredAccepted.value.deliveryState).toBe('delivered');
+
+      const restoredSuppressed = restoredRows.get(`externalReminderJobs/${suppressedId}`) as { backupControl: { executable: boolean }; value: ExternalReminderJob };
+      expect(restoredSuppressed.value.state).toBe('suppressed');
+      expect(restoredSuppressed.value.invalidatedAt).toBe(recoveryNow - 10);
+
+      const restoredUnknown = restoredRows.get(`externalReminderJobs/${unknownId}`) as { backupControl: { executable: boolean }; value: ExternalReminderJob };
+      expect(restoredUnknown.value.state).toBe('unknown');
+      expect(restoredUnknown.value.hadAmbiguousAttempt).toBe(true);
+
+      const restoredLease = restoredRows.get('externalReminderControl/dispatch') as { backupControl: { executable: boolean }; value: { leaseToken: string | null } };
+      expect(restoredLease.backupControl.executable).toBe(false);
+      expect(restoredLease.value.leaseToken).toBeNull();
+    } finally {
+      await rm(backupDir, { recursive: true, force: true });
+    }
   }, 60000);
 });
