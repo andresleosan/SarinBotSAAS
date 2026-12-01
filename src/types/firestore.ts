@@ -153,6 +153,7 @@ export interface TenantClientMemory {
 
 export interface Appointment {
   attendance?: import('@/lib/appointment-attendance').AppointmentAttendanceMetadata;
+  bookingTimeTerms?: import('@/lib/booking-time-rules').AppointmentTimeTerms;
   rescheduleRevision?: number;
   lastRescheduleProposalId?: string;
   rescheduledAt?: number;
