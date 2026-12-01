@@ -11,7 +11,6 @@ import { isWorkRecordAtPath } from '../../shared/platform-whatsapp-work.ts';
 import { isPlatformWhatsAppStoredLinkControl, isPlatformWhatsAppLinkKeyMarker } from '../../shared/platform-whatsapp-link-records.ts';
 import { bookingBeneficiarySchema, bookingSubjectCaseSchema } from '../../src/lib/booking-subject.ts';
 import { factualFaqStateSchema, factualFaqAppliedSchema } from '../../src/lib/business-factual-faq.ts';
-import { appointmentTimeTermsSchema, bookingTimeRulesSchema, BOOKING_TIME_POLICY_MAX_REVISION } from '../../src/lib/booking-time-rules.ts';
 import { businessLocationSchema } from '../../src/lib/business-location.ts';
 import { operationalSignalsStateSchema, operationalSignalsWorkerSchema } from '../../shared/operational-signals.ts';
 import {
@@ -45,9 +44,16 @@ const business = o({ ...strings('id slug name category phoneWhatsApp timezone'),
   socialLinks: z.array(o({ platform: s, url: s })).optional(), location: location.nullable().optional(), logo: logo.optional(), subscription,
   sarinConfig: o({ onboardingCompleted: b, tone: s, customRules: s, intakeFields: z.array(o({ key: s, label: s, required: b })) }), resources: z.array(resource), services: z.array(service), weeklySchedule: week });
 const attendance = o({ revision: n, lastEventId: s });
+const bookingTimeRevision = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER - 1);
+const literalNumbers = values => z.union(values.map(value => z.literal(value)));
+const bookingMinAdvanceMinutes = literalNumbers([0, 30, 60, 120, 240, 720, 1440, 2880]);
+const bookingMaxHorizonDays = literalNumbers([7, 14, 30, 60, 90, 180, 366]);
+const bookingCutoffMinutes = literalNumbers([0, 60, 120, 240, 720, 1440, 2880, 10080]);
+const bookingTimeRules = o({ minAdvanceMinutes: bookingMinAdvanceMinutes, maxHorizonDays: bookingMaxHorizonDays, rescheduleCutoffMinutes: bookingCutoffMinutes, cancelCutoffMinutes: bookingCutoffMinutes });
+const appointmentTimeTerms = o({ version: v, policyRevision: bookingTimeRevision, rescheduleCutoffMinutes: bookingCutoffMinutes, cancelCutoffMinutes: bookingCutoffMinutes });
 const appointment = o({ ...strings('id tenantId dateKey startTimeStr endTimeStr resourceId'), type: z.enum(['appointment', 'manual_block']), status: z.enum(['confirmed', 'cancelled_by_client', 'cancelled_by_owner', 'completed', 'no_show']), createdBy: z.enum(['sarin_client', 'sarin_owner', 'manual_panel']), ...counts('startAt endAt reservedUntilAt createdAt'),
   ...optional({ serviceId: s, serviceName: s, price: money, rescheduleRevision: n, lastRescheduleProposalId: s, rescheduledAt: n, attendance,
-    bookingTimeTerms: appointmentTimeTermsSchema,
+    bookingTimeTerms: appointmentTimeTerms,
     beneficiary: bookingBeneficiarySchema, subjectAuthorization: o({ receiptId: s, bookingRequestId: s, policyRevision: n }),
     representationReview: o({ revision: n, status: z.enum(['declared', 'reviewed', 'needs_contact']), reviewedAt: n.nullable(), reviewedBy: s.nullable() }),
     client: o({ uid: s, name: s, email: s, phone: s.optional(), intakeAnswers: z.record(s, s), hasNoShowHistory: b.optional() }), motivo: s }) });
@@ -134,8 +140,8 @@ function childSchema(root, child) {
     case 'teamAccessEvents': return teamEvent;
     case 'resourceSchedulePolicies': return schedulePolicy;
     case 'resourceScheduleOperations': return o({ version: v, businessId: s, actorUid: s, requestId: s, operationHash: h, resultRevision: n, appliedAt: n });
-    case 'bookingTimePolicies': return o({ version: v, businessId: s, revision: n.max(BOOKING_TIME_POLICY_MAX_REVISION), rules: bookingTimeRulesSchema, updatedAt: n });
-    case 'bookingTimePolicyOperations': return o({ version: v, businessId: s, actorUid: s, requestId: s, commandFingerprint: h, appliedRevision: n.min(1).max(BOOKING_TIME_POLICY_MAX_REVISION), appliedAt: n });
+    case 'bookingTimePolicies': return o({ version: v, businessId: s, revision: bookingTimeRevision, rules: bookingTimeRules, updatedAt: n });
+    case 'bookingTimePolicyOperations': return o({ version: v, businessId: s, actorUid: s, requestId: s, commandFingerprint: h, appliedRevision: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER - 1), appliedAt: n });
     case 'factualFaq': return factualFaqStateSchema;
     case 'factualFaqOperations': return o({ version: v, businessId: s, actorUid: s, requestId: s, commandFingerprint: h, applied: factualFaqAppliedSchema });
     case 'bookingLocks': return o({ version: n, updatedAt: n });

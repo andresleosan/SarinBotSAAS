@@ -209,4 +209,32 @@ describe('daily backup classification', () => {
       expect(() => classify(path, { ...doc, unexpected: 'PRIVATE' })).toThrow('D1_BACKUP_UNCLASSIFIED');
     }
   });
+  it('retains booking time rules policies, receipts, and appointment terms while rejecting invalid enums or extra fields', () => {
+    const policy = {
+      version: 1,
+      businessId: 'demo-business',
+      revision: 1,
+      rules: { minAdvanceMinutes: 60, maxHorizonDays: 7, rescheduleCutoffMinutes: 1440, cancelCutoffMinutes: 120 },
+      updatedAt: recoveryNow,
+    };
+    const operation = {
+      version: 1,
+      businessId: 'demo-business',
+      actorUid: 'demo-owner',
+      requestId: 'demo-req-1',
+      commandFingerprint: 'a'.repeat(64),
+      appliedRevision: 1,
+      appliedAt: recoveryNow,
+    };
+    const aptWithTerms = {
+      ...recoveryAppointment,
+      bookingTimeTerms: { version: 1, policyRevision: 1, rescheduleCutoffMinutes: 1440, cancelCutoffMinutes: 120 },
+    };
+    expect(classify('businesses/demo-business/bookingTimePolicies/current', policy)).toEqual({ kind: 'retain', data: policy, reasonCodes: [] });
+    expect(classify('businesses/demo-business/bookingTimePolicyOperations/op1', operation)).toEqual({ kind: 'retain', data: operation, reasonCodes: [] });
+    expect(classify('businesses/demo-business/appointments/demo-appointment', aptWithTerms).data.bookingTimeTerms).toEqual(aptWithTerms.bookingTimeTerms);
+    expect(() => classify('businesses/demo-business/bookingTimePolicies/current', { ...policy, rules: { ...policy.rules, minAdvanceMinutes: 15 } })).toThrow('D1_BACKUP_UNCLASSIFIED');
+    expect(() => classify('businesses/demo-business/bookingTimePolicyOperations/op1', { ...operation, appliedRevision: 0 })).toThrow('D1_BACKUP_UNCLASSIFIED');
+    expect(() => classify('businesses/demo-business/appointments/demo-appointment', { ...aptWithTerms, bookingTimeTerms: { ...aptWithTerms.bookingTimeTerms, extra: true } })).toThrow('D1_BACKUP_UNCLASSIFIED');
+  });
 });
