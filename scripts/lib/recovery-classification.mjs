@@ -11,6 +11,7 @@ import { isWorkRecordAtPath } from '../../shared/platform-whatsapp-work.ts';
 import { isPlatformWhatsAppStoredLinkControl, isPlatformWhatsAppLinkKeyMarker } from '../../shared/platform-whatsapp-link-records.ts';
 import { bookingBeneficiarySchema, bookingSubjectCaseSchema } from '../../src/lib/booking-subject.ts';
 import { factualFaqStateSchema, factualFaqAppliedSchema } from '../../src/lib/business-factual-faq.ts';
+import { appointmentTimeTermsSchema, bookingTimeRulesSchema, BOOKING_TIME_POLICY_MAX_REVISION } from '../../src/lib/booking-time-rules.ts';
 import { businessLocationSchema } from '../../src/lib/business-location.ts';
 import { operationalSignalsStateSchema, operationalSignalsWorkerSchema } from '../../shared/operational-signals.ts';
 import {
@@ -46,6 +47,7 @@ const business = o({ ...strings('id slug name category phoneWhatsApp timezone'),
 const attendance = o({ revision: n, lastEventId: s });
 const appointment = o({ ...strings('id tenantId dateKey startTimeStr endTimeStr resourceId'), type: z.enum(['appointment', 'manual_block']), status: z.enum(['confirmed', 'cancelled_by_client', 'cancelled_by_owner', 'completed', 'no_show']), createdBy: z.enum(['sarin_client', 'sarin_owner', 'manual_panel']), ...counts('startAt endAt reservedUntilAt createdAt'),
   ...optional({ serviceId: s, serviceName: s, price: money, rescheduleRevision: n, lastRescheduleProposalId: s, rescheduledAt: n, attendance,
+    bookingTimeTerms: appointmentTimeTermsSchema,
     beneficiary: bookingBeneficiarySchema, subjectAuthorization: o({ receiptId: s, bookingRequestId: s, policyRevision: n }),
     representationReview: o({ revision: n, status: z.enum(['declared', 'reviewed', 'needs_contact']), reviewedAt: n.nullable(), reviewedBy: s.nullable() }),
     client: o({ uid: s, name: s, email: s, phone: s.optional(), intakeAnswers: z.record(s, s), hasNoShowHistory: b.optional() }), motivo: s }) });
@@ -84,7 +86,7 @@ const offerRecord = o({ version: v, ...strings('id businessId waitlistRecordId e
 const rescheduleMetadata = o({ appointmentId: s, sourceRevision: n, sourceFingerprint: h, requestId: s, source: o({ ...strings('dateKey startTimeStr endTimeStr resourceId'), resourceName: s.optional(), priceCOP: money.optional() }), targetServiceId: s, targetResourceId: s });
 
 export const BACKUP_CLASSIFIED_ROOTS = ['platformWhatsAppSpending', 'platformSupportConversations', 'platformSupportMessages', 'adminPaymentActions', 'users', 'businesses', 'businessMemberships', 'businessSlugs', 'publicBusinesses', 'paymentReceipts', 'paymentImages', 'platformSettings', 'serverSettings', 'invitations', 'businessLogos', 'chatStates', 'bookingProposals', 'responseQuotaScopes', 'responseQuotaTurns', 'responseQuotaReceipts', 'aiBudgetCalls', 'aiBudgetPeriods', 'aiUsageCalls', 'aiUsageMonths', 'aiUsageMeta', 'whatsappNumbers', 'whatsappBusinesses', 'whatsappInbox', 'whatsappOutbox', 'whatsappConversations', 'whatsappMessageIds', 'whatsappUsage', 'platformWhatsAppEvents', 'platformWhatsAppConversations', 'platformWhatsAppLinks', 'platformWhatsAppLinkChallenges', 'platformWhatsAppJobs', 'platformWhatsAppOutbox', 'platformWhatsAppBudgetCalls', 'platformWhatsAppBudgetPeriods', 'externalReminderJobs', 'externalReminderControl'];
-export const BACKUP_CLASSIFIED_CHILDREN = { businesses: ['appointments', 'attendanceEvents', 'ownerRescheduleProposals', 'bookingLocks', 'clientPolicies', 'reminderPreferences', 'reminderReceipts', 'externalReminderSettings', 'externalReminderPreferences', 'waitlistRequests', 'waitlistOwnerReviews', 'waitlistOfferHeads', 'waitlistOffers', 'resourceSchedulePolicies', 'resourceScheduleOperations', 'factualFaq', 'factualFaqOperations', 'teamAccessEvents'], responseQuotaScopes: ['periods'], responseQuotaTurns: ['reviews'], aiUsageMonths: ['businesses'], whatsappUsage: ['businesses'] };
+export const BACKUP_CLASSIFIED_CHILDREN = { businesses: ['appointments', 'attendanceEvents', 'ownerRescheduleProposals', 'bookingLocks', 'clientPolicies', 'reminderPreferences', 'reminderReceipts', 'externalReminderSettings', 'externalReminderPreferences', 'waitlistRequests', 'waitlistOwnerReviews', 'waitlistOfferHeads', 'waitlistOffers', 'resourceSchedulePolicies', 'resourceScheduleOperations', 'factualFaq', 'factualFaqOperations', 'teamAccessEvents', 'bookingTimePolicies', 'bookingTimePolicyOperations'], responseQuotaScopes: ['periods'], responseQuotaTurns: ['reviews'], aiUsageMonths: ['businesses'], whatsappUsage: ['businesses'] };
 
 function serverSchema(id, data) {
   if (id === 'bookingAdmissionProtocol') return bookingAdmissionProtocolSchema;
@@ -132,6 +134,8 @@ function childSchema(root, child) {
     case 'teamAccessEvents': return teamEvent;
     case 'resourceSchedulePolicies': return schedulePolicy;
     case 'resourceScheduleOperations': return o({ version: v, businessId: s, actorUid: s, requestId: s, operationHash: h, resultRevision: n, appliedAt: n });
+    case 'bookingTimePolicies': return o({ version: v, businessId: s, revision: n.max(BOOKING_TIME_POLICY_MAX_REVISION), rules: bookingTimeRulesSchema, updatedAt: n });
+    case 'bookingTimePolicyOperations': return o({ version: v, businessId: s, actorUid: s, requestId: s, commandFingerprint: h, appliedRevision: n.min(1).max(BOOKING_TIME_POLICY_MAX_REVISION), appliedAt: n });
     case 'factualFaq': return factualFaqStateSchema;
     case 'factualFaqOperations': return o({ version: v, businessId: s, actorUid: s, requestId: s, commandFingerprint: h, applied: factualFaqAppliedSchema });
     case 'bookingLocks': return o({ version: n, updatedAt: n });

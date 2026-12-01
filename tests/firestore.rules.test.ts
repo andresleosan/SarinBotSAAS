@@ -270,4 +270,45 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('Firestore rules on real e
         await assertFails(deleteDoc(ref));
       }
     }
-  });});
+  });
+  it('keeps bookingTimePolicies and bookingTimePolicyOperations private from every browser principal', async () => {
+    await environment.withSecurityRulesDisabled(async context => {
+      await setDoc(doc(context.firestore(), 'businesses/one/bookingTimePolicies/current'), {
+        version: 1,
+        businessId: 'one',
+        revision: 1,
+        rules: { minAdvanceMinutes: 60, maxHorizonDays: 7, rescheduleCutoffMinutes: 1440, cancelCutoffMinutes: 120 },
+        updatedAt: 1,
+      });
+      await setDoc(doc(context.firestore(), 'businesses/one/bookingTimePolicyOperations/synthetic'), {
+        version: 1,
+        businessId: 'one',
+        actorUid: 'owner-one',
+        requestId: 'demo-req-1',
+        commandFingerprint: 'a'.repeat(64),
+        appliedRevision: 1,
+        appliedAt: 1,
+      });
+    });
+    for (const context of [
+      environment.unauthenticatedContext(),
+      environment.authenticatedContext('customer'),
+      environment.authenticatedContext('owner-one'),
+      environment.authenticatedContext('other-account'),
+      environment.authenticatedContext('stale-admin', { role: 'superadmin', isSuperadmin: true }),
+    ]) {
+      const db = context.firestore();
+      for (const path of [
+        'businesses/one/bookingTimePolicies/current',
+        'businesses/one/bookingTimePolicyOperations/synthetic',
+      ]) {
+        const ref = doc(db, path);
+        await assertFails(getDoc(ref));
+        await assertFails(getDocs(collection(db, path.split('/').slice(0, -1).join('/'))));
+        await assertFails(setDoc(ref, { revision: 2 }));
+        await assertFails(updateDoc(ref, { revision: 2 }));
+        await assertFails(deleteDoc(ref));
+      }
+    }
+  });
+});

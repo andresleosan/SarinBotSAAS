@@ -10,6 +10,10 @@ import {
 } from '../../../shared/external-appointment-reminders';
 import { externalReminderPreferenceDocId } from './external-reminder-preferences';
 import { parseExternalReminderJob } from './external-reminder-jobs';
+import {
+  storedBookingTimePolicyOperationSchema,
+  storedBookingTimePolicyRecordSchema,
+} from './booking-time-rules';
 import { documentIdSchema } from './schemas';
 import { HttpError } from './http';
 
@@ -144,6 +148,81 @@ export async function deleteExportedReminderData(db: Database, supplied: Reminde
       } else {
         throw new HttpError(400, 'La exportación privada no es válida.');
       }
+    }
+    return { deleted: current.length };
+  });
+}
+
+const policyScopeSchema = z.object({
+  businessId: documentIdSchema,
+  ownerUid: z.string().min(1).max(128).optional(),
+}).strict();
+type PolicyScope = z.infer<typeof policyScopeSchema>;
+export type BookingTimePolicyDataExport = { version: 1; scope: PolicyScope; documents: Row[]; sha256: string };
+const policyExportSchema = z.object({
+  version: z.literal(1),
+  scope: policyScopeSchema,
+  documents: z.array(z.object({ path: z.string(), data: z.record(z.string(), z.unknown()) }).strict()),
+  sha256: z.string().regex(/^[a-f0-9]{64}$/),
+}).strict();
+
+async function collectBookingTimePolicyRows(db: Database, tx: Transaction, scope: PolicyScope): Promise<Row[]> {
+  const rows: Row[] = [];
+  const businessRef = db.collection('businesses').doc(scope.businessId);
+  const [policyDoc, opsSnapshot] = await Promise.all([
+    scope.ownerUid ? Promise.resolve(null) : tx.get(businessRef.collection('bookingTimePolicies').doc('current')),
+    tx.get(businessRef.collection('bookingTimePolicyOperations')),
+  ]);
+  if (policyDoc?.exists) {
+    const data = policyDoc.data()!;
+    const parsed = storedBookingTimePolicyRecordSchema.safeParse(data);
+    if (!parsed.success || parsed.data.businessId !== scope.businessId) throw invalidInventory();
+    pushValidatedRow(rows, `businesses/${scope.businessId}/bookingTimePolicies/current`, data);
+  }
+  if (opsSnapshot.size > 1000) throw overflowInventory();
+  for (const document of opsSnapshot.docs) {
+    const data = document.data();
+    const parsed = storedBookingTimePolicyOperationSchema.safeParse(data);
+    if (!parsed.success || parsed.data.businessId !== scope.businessId) throw invalidInventory();
+    if (!scope.ownerUid || parsed.data.actorUid === scope.ownerUid) {
+      pushValidatedRow(rows, `businesses/${scope.businessId}/bookingTimePolicyOperations/${document.id}`, data);
+    }
+  }
+  return rows.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+}
+
+/** Private operational helper: exports booking time policy state and receipts without public routes. */
+export async function exportBookingTimePolicyData(
+  db: Database,
+  supplied: PolicyScope,
+): Promise<BookingTimePolicyDataExport> {
+  const scope = policyScopeSchema.parse(supplied);
+  const documents = await db.runTransaction(tx => collectBookingTimePolicyRows(db, tx, scope));
+  return { version: 1, scope, documents, sha256: digest(scope, documents) };
+}
+
+/** Exact exported booking-time-policy inventory must match in one transaction before deletion. */
+export async function deleteExportedBookingTimePolicyData(
+  db: Database,
+  supplied: BookingTimePolicyDataExport,
+): Promise<{ deleted: number }> {
+  const parsed = policyExportSchema.safeParse(supplied);
+  if (!parsed.success || !isDataJson(parsed.data) || digest(parsed.data.scope, parsed.data.documents) !== parsed.data.sha256) {
+    throw new HttpError(400, 'La exportación privada no es válida.');
+  }
+  const exported = parsed.data;
+  if (exported.documents.length > 100) {
+    throw new HttpError(413, 'La eliminación admite hasta 100 documentos por ámbito. Divide y vuelve a exportar.');
+  }
+  return db.runTransaction(async tx => {
+    const current = await collectBookingTimePolicyRows(db, tx, exported.scope);
+    if (digest(exported.scope, current) !== exported.sha256) {
+      throw new HttpError(409, 'Los plazos de reserva cambiaron desde la exportación. Revisa una exportación nueva.');
+    }
+    for (const row of current) {
+      const parts = row.path.split('/');
+      if (parts.length !== 4) throw new HttpError(400, 'La exportación privada no es válida.');
+      tx.delete(db.collection(parts[0]).doc(parts[1]).collection(parts[2]).doc(parts[3]));
     }
     return { deleted: current.length };
   });
