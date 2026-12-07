@@ -1,4 +1,5 @@
 import 'server-only';
+import { readBookingTimePolicy } from './booking-time-rules';
 import { readResourceSchedulePolicy } from './resource-schedules';
 import type { ChatActor } from '@/types/chat';
 import type { Database as Firestore, Transaction } from '@/lib/storage/types';
@@ -41,9 +42,10 @@ export async function readAvailability(business: Business, dateKey: string, serv
     const current = document.data() as Business;
     if (!current.sarinConfig.onboardingCompleted || !current.slug) throw new HttpError(403, 'El negocio todavía no está configurado.');
     if (!isSubscriptionAllowed(current)) throw new HttpError(402, 'La suscripción del negocio está vencida.');
+    const bookingTimePolicy = await readBookingTimePolicy(transaction, business.id, db);
     const resourceSchedulePolicy = await readResourceSchedulePolicy(transaction, business.id, db);
     const snapshot = await transaction.get(reference.collection('appointments').where('dateKey', '==', dateKey).where('status', '==', 'confirmed'));
-    return getAvailableSlots({ resourceSchedulePolicy, tenant: current, dateKey, serviceId, resourceId, existingAppointments: snapshot.docs.map((document) => document.data() as Appointment) });
+    return getAvailableSlots({ resourceSchedulePolicy, bookingTimePolicy, bookingTimeMode: 'client_booking', tenant: current, dateKey, serviceId, resourceId, existingAppointments: snapshot.docs.map((document) => document.data() as Appointment), now: Date.now() });
   });
 }
 
@@ -95,9 +97,10 @@ export async function prepareAppointmentInTransaction(transaction: Transaction, 
   const service = business.services.find((candidate) => candidate.id === input.serviceId);
   if (!service) throw new HttpError(400, 'El servicio no existe.');
   if (business.sarinConfig.intakeFields.some((field) => field.required && !input.intakeAnswers[field.key]?.trim())) throw new HttpError(400, 'Faltan respuestas obligatorias para agendar.');
+  const bookingTimePolicy = await readBookingTimePolicy(transaction, business.id, db);
   const query = businessReference.collection('appointments').where('dateKey', '==', input.dateKey).where('resourceId', '==', input.resourceId).where('status', '==', 'confirmed');
   const snapshot = await transaction.get(query);
-  const availability = getAvailableSlots({ resourceSchedulePolicy: await readResourceSchedulePolicy(transaction, business.id, db), tenant: business, dateKey: input.dateKey, serviceId: input.serviceId, resourceId: input.resourceId, existingAppointments: snapshot.docs.map((document) => document.data() as Appointment) });
+  const availability = getAvailableSlots({ resourceSchedulePolicy: await readResourceSchedulePolicy(transaction, business.id, db), bookingTimePolicy, bookingTimeMode: 'client_booking', tenant: business, dateKey: input.dateKey, serviceId: input.serviceId, resourceId: input.resourceId, existingAppointments: snapshot.docs.map((document) => document.data() as Appointment), now: Date.now() });
   if (!availability.some((resource) => resource.slots.includes(input.startTimeStr))) throw new HttpError(409, 'El horario ya no está disponible. Consulta otra hora.');
   const startAt = toColombiaTimestamp(input.dateKey, input.startTimeStr);
   const endAt = startAt + service.durationMinutes * 60000;

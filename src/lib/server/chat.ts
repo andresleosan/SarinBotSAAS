@@ -176,13 +176,13 @@ export async function runSarinChat({ user, body: suppliedBody, signal, channel =
           if (body.mode === 'sarin_client' && selection.serviceId && selection.resourceId && selection.dateKey && selection.startTimeStr && channel === 'web') data.proposal = await createBookingProposal(user, business.id, { serviceId: selection.serviceId, resourceId: selection.resourceId, dateKey: selection.dateKey, startTimeStr: selection.startTimeStr }, body.requestId, db, undefined, undefined, quotaEffectHooks(identityFor(quota.reservation), db));
           break;
         case 'availability':
-          if (selection.dateKey && selection.serviceId) data.availability = await readAvailability(business, selection.dateKey, selection.serviceId, selection.resourceId);
+          if (selection.dateKey && selection.serviceId) data.availability = await readAvailability(business, selection.dateKey, selection.serviceId, selection.resourceId, db);
           break;
         case 'own_appointments': {
           const page = await readClientAppointmentsPage(user, business.id, { version: 1, view: 'upcoming' }, db);
           data.appointments = page.rows; data.moreAppointments = page.nextCursor !== null; break;
         }
-        case 'owner_agenda': if (selection.dateKey) data.appointments = await readAppointments(business.id, selection.dateKey, user); break;
+        case 'owner_agenda': if (selection.dateKey) data.appointments = await readAppointments(business.id, selection.dateKey, user, db); break;
         case 'owner_usage': data.remainingResponses = (await getResponseQuota(business.id)).currentPeriod?.remainingResponses; break;
         case 'configure_business': data.hasDraft = Boolean(interpreted.configurationDraft); break;
       }

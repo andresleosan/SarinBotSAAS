@@ -22,6 +22,7 @@ import { bookingSubjectHash } from './booking-subject-consent';
 import { clientPolicyKey, clientUidSchema } from './client-policy';
 import { prepareBookingActionAdmission } from './booking-action-admission';
 import { readVerifiedAttendanceHead } from './appointment-attendance';
+import { readBookingTimePolicy } from './booking-time-rules';
 import { readResourceSchedulePolicy, resourceDayScheduleFingerprint } from './resource-schedules';
 import { externalReminderPreferenceDocId, parseExternalReminderPreferenceRecord } from './external-reminder-preferences';
 import { isExternalEmailPrepareEnabled, prepareExternalReminderInvalidation, prepareExternalReminderJob } from './external-reminder-jobs';
@@ -122,11 +123,12 @@ function targetCatalog(business: Business, source: Appointment, resourceId: stri
   return { service, resource: resource.data };
 }
 async function destinationContext(tx: Transaction, db: Database, business: Business, source: Appointment, dateKey: string, resourceId?: string) {
+  const bookingTimePolicy = await readBookingTimePolicy(tx, business.id, db);
   const policy = await readResourceSchedulePolicy(tx, business.id, db);
   let query = db.collection('businesses').doc(business.id).collection('appointments').where('dateKey', '==', dateKey).where('status', '==', 'confirmed');
   if (resourceId) query = query.where('resourceId', '==', resourceId);
   const appointments = await tx.get(query);
-  return { policy, appointments: appointments.docs.filter(doc => doc.id !== source.id).map(doc => doc.data() as Appointment) };
+  return { policy, bookingTimePolicy, appointments: appointments.docs.filter(doc => doc.id !== source.id).map(doc => doc.data() as Appointment) };
 }
 function recovery(record: ProposalRecord, appointment: Appointment): OwnerRescheduleRecovery {
   const parsed = ownerRescheduleRecoverySchema.safeParse({ proposal: view(record), state: record.state, appointment, result: record.result });
@@ -150,7 +152,7 @@ export async function readOwnerRescheduleAvailability(owner: ChatActor, business
     if (input.resourceId) targetCatalog(business, source, input.resourceId);
     const context = await destinationContext(tx, db, business, source, input.dateKey, input.resourceId), now = Date.now();
     assertWritable(state, input, now, business); assertHorizon(input.dateKey, now);
-    return getAvailableSlots({ tenant: business, resourceSchedulePolicy: context.policy, dateKey: input.dateKey, serviceId: source.serviceId!, resourceId: input.resourceId, existingAppointments: context.appointments, now });
+    return getAvailableSlots({ tenant: business, resourceSchedulePolicy: context.policy, bookingTimePolicy: context.bookingTimePolicy, bookingTimeMode: 'owner_reschedule', dateKey: input.dateKey, serviceId: source.serviceId!, resourceId: input.resourceId, existingAppointments: context.appointments, now });
   });
 }
 export async function prepareOwnerReschedule(owner: ChatActor, businessId: string, appointmentId: string, supplied: OwnerRescheduleCommand, db: Database = getAdminDb()): Promise<{ proposal: OwnerRescheduleProposalView; replayed: boolean }> {
@@ -172,7 +174,7 @@ export async function prepareOwnerReschedule(owner: ChatActor, businessId: strin
     const context = await destinationContext(tx, db, business, source, selection.dateKey, selection.resourceId);
     const admit = await prepareBookingActionAdmission(tx, db, owner.uid, businessId, 'proposal', `owner-reschedule:${input.requestId}`);
     const now = Date.now(); assertWritable(state, input, now, business); assertHorizon(selection.dateKey, now);
-    if (!getAvailableSlots({ tenant: business, resourceSchedulePolicy: context.policy, ...selection, serviceId: catalog.service.id, existingAppointments: context.appointments, now }).some(item => item.resourceId === selection.resourceId && item.slots.includes(selection.startTimeStr))) throw new HttpError(409, 'El horario ya no está disponible. Consulta otra hora.');
+    if (!getAvailableSlots({ tenant: business, resourceSchedulePolicy: context.policy, bookingTimePolicy: context.bookingTimePolicy, bookingTimeMode: 'owner_reschedule', ...selection, serviceId: catalog.service.id, existingAppointments: context.appointments, now }).some(item => item.resourceId === selection.resourceId && item.slots.includes(selection.startTimeStr))) throw new HttpError(409, 'El horario ya no está disponible. Consulta otra hora.');
     const startAt = toColombiaTimestamp(selection.dateKey, selection.startTimeStr), endAt = startAt + catalog.service.durationMinutes * 60000;
     const record: ProposalRecord = recordSchema.parse({
       version: 1, id, businessId, appointmentId, requestId: input.requestId, sourceRevision: input.sourceRevision, sourceFingerprint: input.sourceFingerprint,
@@ -220,7 +222,7 @@ export async function confirmOwnerReschedule(owner: ChatActor, businessId: strin
     const locks = await Promise.all(lockRefs.map(lock => tx.get(lock))), now = Date.now();
     if (record.expiresAt <= now) return close(now);
     assertWritable(state, record, now, business); assertHorizon(target.dateKey, now);
-    if (!getAvailableSlots({ tenant: business, resourceSchedulePolicy: context.policy, dateKey: target.dateKey, resourceId: target.resourceId, serviceId: catalog.service.id, existingAppointments: context.appointments, now }).some(item => item.resourceId === target.resourceId && item.slots.includes(target.startTimeStr))) throw new HttpError(409, 'El horario ya no está disponible. Consulta otra hora.');
+    if (!getAvailableSlots({ tenant: business, resourceSchedulePolicy: context.policy, bookingTimePolicy: context.bookingTimePolicy, bookingTimeMode: 'owner_reschedule', dateKey: target.dateKey, resourceId: target.resourceId, serviceId: catalog.service.id, existingAppointments: context.appointments, now }).some(item => item.resourceId === target.resourceId && item.slots.includes(target.startTimeStr))) throw new HttpError(409, 'El horario ya no está disponible. Consulta otra hora.');
     const versions = locks.map(lock => {
       if (!lock.exists) return 0;
       const version = lock.data()?.version;

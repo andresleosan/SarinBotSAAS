@@ -1,4 +1,5 @@
 import 'server-only';
+import { readBookingTimePolicy } from './booking-time-rules';
 import { readResourceSchedulePolicy } from './resource-schedules';
 import type { z } from 'zod';
 import type { Appointment, Business } from '@/types/firestore';
@@ -73,10 +74,14 @@ export async function readAppointmentRescheduleAvailability(user: ChatActor, bus
     await assertBookingIntakePolicy(tx, businessId, business.sarinConfig.intakeFields, db); await assertClientCanReschedule(tx, business, user.uid, db);
     const service = currentRescheduleService(business, source);
     if (input.resourceId && !business.resources.some(resource => resource.id === input.resourceId && resource.active && service.resourceIds.includes(resource.id))) throw new HttpError(400, 'Selecciona un profesional disponible para este servicio.');
-    const appointments = await tx.get(db.collection('businesses').doc(businessId).collection('appointments').where('dateKey', '==', input.dateKey).where('status', '==', 'confirmed'));
+    const [appointments, bookingTimePolicy, resourceSchedulePolicy] = await Promise.all([
+      tx.get(db.collection('businesses').doc(businessId).collection('appointments').where('dateKey', '==', input.dateKey).where('status', '==', 'confirmed')),
+      readBookingTimePolicy(tx, business.id, db),
+      readResourceSchedulePolicy(tx, business.id, db),
+    ]);
     const now = Date.now(); assertRescheduleSource(source, user, businessId, input, now); assertRescheduleAccess(business, now);
     if (toColombiaTimestamp(input.dateKey, '00:00') > now + 366 * 86400000) throw new HttpError(400, 'Puedes reservar hasta un año por adelantado.');
-    return getAvailableSlots({ resourceSchedulePolicy: await readResourceSchedulePolicy(tx, business.id, db), tenant: business, dateKey: input.dateKey, serviceId: service.id, resourceId: input.resourceId, existingAppointments: appointments.docs.filter(doc => doc.id !== source.id).map(doc => doc.data() as Appointment), now });
+    return getAvailableSlots({ resourceSchedulePolicy, bookingTimePolicy, bookingTimeMode: 'client_booking', tenant: business, dateKey: input.dateKey, serviceId: service.id, resourceId: input.resourceId, existingAppointments: appointments.docs.filter(doc => doc.id !== source.id).map(doc => doc.data() as Appointment), now });
   });
 }
 export async function createAppointmentRescheduleProposal(user: ChatActor, businessId: string, supplied: z.input<typeof appointmentRescheduleProposalSchema>, db: Database = getAdminDb()) {
@@ -99,15 +104,17 @@ export async function rescheduleAppointmentInTransaction(tx: Transaction, user: 
   const service = currentRescheduleService(business, source);
   const keys = [...new Set([`${source.dateKey}_${source.resourceId}`, `${selection.dateKey}_${selection.resourceId}`, `client_${clientPolicyKey(user.uid)}`])];
   const lockRefs = keys.map(key => businessRef.collection('bookingLocks').doc(key));
-  const [appointments, locks] = await Promise.all([
+  const [appointments, locks, bookingTimePolicy, resourceSchedulePolicy] = await Promise.all([
     tx.get(businessRef.collection('appointments').where('dateKey', '==', selection.dateKey).where('resourceId', '==', selection.resourceId).where('status', '==', 'confirmed')),
     Promise.all(lockRefs.map(ref => tx.get(ref))),
+    readBookingTimePolicy(tx, business.id, db),
+    readResourceSchedulePolicy(tx, business.id, db),
   ]);
   const now = Date.now();
   if (expiresAt <= now) return null;
   assertRescheduleSource(source, user, business.id, context, now); assertRescheduleAccess(business, now);
   if (toColombiaTimestamp(selection.dateKey, '00:00') > now + 366 * 86400000) throw new HttpError(400, 'Puedes reservar hasta un año por adelantado.');
-  if (!getAvailableSlots({ resourceSchedulePolicy: await readResourceSchedulePolicy(tx, business.id, db), tenant: business, ...selection, existingAppointments: appointments.docs.filter(doc => doc.id !== source.id).map(doc => doc.data() as Appointment), now }).some(resource => resource.slots.includes(selection.startTimeStr))) throw new HttpError(409, 'El horario ya no está disponible. Consulta otra hora.');
+  if (!getAvailableSlots({ resourceSchedulePolicy, bookingTimePolicy, bookingTimeMode: 'client_booking', tenant: business, ...selection, existingAppointments: appointments.docs.filter(doc => doc.id !== source.id).map(doc => doc.data() as Appointment), now }).some(resource => resource.slots.includes(selection.startTimeStr))) throw new HttpError(409, 'El horario ya no está disponible. Consulta otra hora.');
   const startAt = toColombiaTimestamp(selection.dateKey, selection.startTimeStr), endAt = startAt + service.durationMinutes * 60000;
   const revision = metadata.sourceRevision + 1;
   const appointment: Appointment = { ...source, dateKey: selection.dateKey, startTimeStr: selection.startTimeStr, endTimeStr: toTimeStr(toMinutes(selection.startTimeStr) + service.durationMinutes), startAt, endAt, reservedUntilAt: endAt + service.bufferMinutes * 60000, resourceId: selection.resourceId, serviceName: service.name, price: service.price, rescheduleRevision: revision, lastRescheduleProposalId: proposalId, rescheduledAt: now };

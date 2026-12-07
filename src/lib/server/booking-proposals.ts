@@ -1,4 +1,5 @@
 import 'server-only';
+import { readBookingTimePolicy } from './booking-time-rules';
 import { readResourceSchedulePolicy } from './resource-schedules';
 import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
@@ -93,10 +94,12 @@ export async function createBookingProposal(user: ChatActor, businessId: string,
     if (source && source.dateKey === selection.dateKey && source.startTimeStr === selection.startTimeStr && source.resourceId === selection.resourceId) throw new HttpError(400, 'Selecciona un horario o profesional diferente.', 'RESCHEDULE_NO_CHANGE');
     const appointments = await tx.get(businessRef.collection('appointments').where('dateKey', '==', selection.dateKey).where('resourceId', '==', selection.resourceId).where('status', '==', 'confirmed'));
     const admit = subject || source ? await prepareBookingActionAdmission(tx, db, user.uid, businessId, 'proposal', requestId) : null;
+    const bookingTimePolicy = await readBookingTimePolicy(tx, business.id, db);
+    const resourceSchedulePolicy = await readResourceSchedulePolicy(tx, business.id, db);
     const now = Date.now();
     if (source && reschedule) { assertRescheduleSource(source, user, businessId, reschedule, now); assertRescheduleAccess(business, now); }
     if (toColombiaTimestamp(selection.dateKey, '00:00') > now + 366 * 86400000) throw new HttpError(400, 'Puedes reservar hasta un año por adelantado.');
-    if (!getAvailableSlots({ resourceSchedulePolicy: await readResourceSchedulePolicy(tx, business.id, db), tenant: business, ...selection, existingAppointments: appointments.docs.filter(doc => doc.id !== source?.id).map(doc => doc.data() as Appointment), now }).some(item => item.slots.includes(selection.startTimeStr))) throw new HttpError(409, 'El horario ya no está disponible.');
+    if (!getAvailableSlots({ resourceSchedulePolicy, bookingTimePolicy, bookingTimeMode: 'client_booking', tenant: business, ...selection, existingAppointments: appointments.docs.filter(doc => doc.id !== source?.id).map(doc => doc.data() as Appointment), now }).some(item => item.slots.includes(selection.startTimeStr))) throw new HttpError(409, 'El horario ya no está disponible.');
     const metadata: AppointmentRescheduleMetadata | undefined = source && reschedule ? { appointmentId: source.id, sourceRevision: reschedule.sourceRevision, sourceFingerprint: appointmentRescheduleFingerprint(source), requestId, source: { dateKey: source.dateKey, startTimeStr: source.startTimeStr, endTimeStr: source.endTimeStr, resourceId: source.resourceId, ...(business.resources.find(item => item.id === source.resourceId)?.name ? { resourceName: business.resources.find(item => item.id === source.resourceId)!.name } : {}), ...(source.price !== undefined ? { priceCOP: source.price } : {}) }, targetServiceId: service.id, targetResourceId: resource.id } : undefined;
     const proposal: Proposal = proposalSchema.parse({ version: subject ? 2 : 1, id, businessId, actorUid: user.uid, selection, service, resource, intakeFields: subject && (capability.dataMode === 'health' || subject.case.subjectKind === 'represented_minor') ? [] : business.sarinConfig.intakeFields, createdAt: now, expiresAt: now + 600000, appointmentId: null, policyRevision: capability.revision,
       ...(subject ? { subjectCase: subject.case, beneficiaryHash: bookingSubjectHash(subject.beneficiary), authorization } : {}), ...(metadata ? { reschedule: metadata } : {}) });
