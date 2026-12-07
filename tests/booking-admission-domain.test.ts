@@ -78,10 +78,13 @@ function activePolicy(): BookingPolicyV2 {
 
 describe('R0-POLICY-B4 domain entry admission guards', () => {
   beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.parse('2026-11-25T15:00:00Z'));
     vi.stubEnv('SUPERADMIN_UID', 'demo-admin');
     vi.stubEnv('SARIN_TEAM_ACCESS_ENABLED', 'true');
   });
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllEnvs();
   });
 

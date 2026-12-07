@@ -67,9 +67,12 @@ function activePolicy(): BookingPolicyV2 {
 
 describe('R0-POLICY-B4 independent durable recovery', () => {
   beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.parse('2026-11-25T15:00:00Z'));
     vi.stubEnv('SUPERADMIN_UID', 'demo-admin');
   });
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllEnvs();
   });
 
